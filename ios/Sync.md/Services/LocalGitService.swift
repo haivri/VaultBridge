@@ -60,7 +60,9 @@ enum LocalGitError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .suspiciousChanges(let review):
-            return "\(review.paths.count) unexpected file changes need your review. Previous versions are protected; nothing has been uploaded."
+            return review.paths.count == 1
+                ? "1 file needs a quick look before it is saved. Nothing has been lost or uploaded."
+                : "\(review.paths.count) files need a quick look before they are saved. Nothing has been lost or uploaded."
         case .notCloned:
             return String(localized: "Repository not cloned yet. Clone it first.")
         case .invalidRemoteURL:
@@ -2261,6 +2263,14 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             var index: OpaquePointer?
             defer { if let index { git_index_free(index) } }
             try git2Check(git_repository_index(&index, repo), context: "Read merged index")
+            if git_index_has_conflicts(index) != 0 {
+                // Git stops on anything that touches neighbouring lines. Most
+                // of those fit together without a person; only a real clash
+                // of wording is left for the review screen.
+                let serverIsNewer = git_commit_time(sourceCommit) >= git_commit_time(headCommit)
+                try Self.combineAutomatically(repo: repo, index: index, serverIsNewer: serverIsNewer)
+                try git2Check(git_index_write(index), context: "Save combined files")
+            }
             if git_index_has_conflicts(index) != 0 { throw LocalGitError.mergeConflictsDetected }
 
             var treeOid = git_oid()
@@ -3030,6 +3040,67 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
     }
 
     private static let conflictBlobByteCap = 2 * 1024 * 1024
+
+    /// Applies the documented no-question combine rules to each conflicted
+    /// file. A file that still needs a choice keeps its conflict in the index
+    /// but shows this iPhone's text on disk, never Git's conflict markers.
+    private static func combineAutomatically(repo: OpaquePointer?, index: OpaquePointer?, serverIsNewer: Bool) throws {
+        struct Pending { let path: String; let ancestor: ConflictFileSide?; let ours: ConflictFileSide?; let theirs: ConflictFileSide? }
+        var pending: [Pending] = []
+        var iterator: OpaquePointer?
+        try git2Check(git_index_conflict_iterator_new(&iterator, index), context: "Read files to combine")
+        while true {
+            var ancestor: UnsafePointer<git_index_entry>?
+            var ours: UnsafePointer<git_index_entry>?
+            var theirs: UnsafePointer<git_index_entry>?
+            let code = git_index_conflict_next(&ancestor, &ours, &theirs, iterator)
+            if code == GIT_ITEROVER.rawValue { break }
+            if code != 0 { git_index_conflict_iterator_free(iterator); try git2Check(code, context: "Read files to combine") }
+            let regular: (UnsafePointer<git_index_entry>?) -> Bool = { $0 == nil || $0!.pointee.mode == 0o100644 }
+            guard let ours, let theirs, regular(ancestor), regular(ours), regular(theirs),
+                  String(cString: ours.pointee.path) == String(cString: theirs.pointee.path),
+                  ancestor == nil || String(cString: ancestor!.pointee.path) == String(cString: ours.pointee.path) else { continue }
+            pending.append(Pending(
+                path: String(cString: ours.pointee.path),
+                ancestor: try readConflictSide(repo: repo, entry: ancestor),
+                ours: try readConflictSide(repo: repo, entry: ours),
+                theirs: try readConflictSide(repo: repo, entry: theirs)
+            ))
+        }
+        // Finish reading before changing the index the iterator walks.
+        git_index_conflict_iterator_free(iterator)
+
+        for item in pending {
+            guard let ours = item.ours, let theirs = item.theirs,
+                  !ours.isBinary, !theirs.isBinary, item.ancestor?.isBinary != true,
+                  let phone = ours.content, let server = theirs.content,
+                  item.ancestor == nil || item.ancestor?.content != nil else { continue }
+            let file = try guardedFile(item.path, repo: repo)
+            let lower = item.path.lowercased()
+            var combined: Data?
+            if lower.hasSuffix(".md") {
+                if let phoneText = String(data: phone, encoding: .utf8), let serverText = String(data: server, encoding: .utf8) {
+                    let baseText = item.ancestor?.content.flatMap { String(data: $0, encoding: .utf8) }
+                    if item.ancestor == nil || baseText != nil {
+                        combined = AutomaticCombine.note(base: baseText, phone: phoneText, server: serverText).map { Data($0.utf8) }
+                    }
+                }
+            } else if lower.hasPrefix(".obsidian/"), lower.hasSuffix(".json") {
+                combined = AutomaticCombine.settings(base: item.ancestor?.content, phone: phone, server: server, serverIsNewer: serverIsNewer)
+            }
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard let combined else {
+                try phone.write(to: file, options: .atomic)
+                continue
+            }
+            try combined.write(to: file, options: .atomic)
+            try item.path.withCString { cPath in
+                let removeCode = git_index_conflict_remove(index, cPath)
+                if removeCode != 0 && removeCode != GIT_ENOTFOUND.rawValue { try git2Check(removeCode, context: "Record combined file") }
+                try git2Check(git_index_add_bypath(index, cPath), context: "Save combined file")
+            }
+        }
+    }
 
     // MARK: - Diff
 
@@ -5607,12 +5678,23 @@ extension LocalGitService {
         for version in approval.versions {
             guard try blobID(repo: repo, commitOID: &head, path: version.path) == version.oid else { return }
         }
+        // The approved version is saved. It is this device's own work now,
+        // so it is not protected again: the next edit must not ask twice.
         let paths = Set(approval.versions.map(\.path))
         manifest.incoming.removeAll { paths.contains($0.path) }
-        for version in approval.versions {
-            if let oid = version.oid { manifest.incoming.append(ReceivedFile(path: version.path, expected: oid, previous: nil)) }
-        }
         manifest.approval = nil; manifest.approved = nil
+        try writeSafety(manifest, repo: repo)
+    }
+    /// Protection covers a received file only until this device saves its own
+    /// version of it. After that both versions are in history and the record
+    /// would only turn later edits into questions.
+    private static func retireSavedProtection(repo: OpaquePointer?, manifest: inout SafetyManifest) throws {
+        guard !manifest.incoming.isEmpty, manifest.approval == nil else { return }
+        var head = git_oid()
+        guard git_reference_name_to_id(&head, repo, "HEAD") == 0 else { return }
+        let kept = try manifest.incoming.filter { try blobID(repo: repo, commitOID: &head, path: $0.path) == $0.expected }
+        guard kept.count != manifest.incoming.count else { return }
+        manifest.incoming = kept
         try writeSafety(manifest, repo: repo)
     }
     private static func indexFingerprint(repo: OpaquePointer?) throws -> String {
@@ -5713,6 +5795,7 @@ extension LocalGitService {
         if deleted.count >= 20 || (deleted.count >= 5 && Double(deleted.count) / Double(total) >= 0.2) { paths.formUnion(deleted.map(\.path)) }
         var manifest = try readSafety(repo: repo)
         try settleSafetyApproval(repo: repo, manifest: &manifest)
+        try retireSavedProtection(repo: repo, manifest: &manifest)
         var details: [SyncSafetyReview.Detail] = []
         for received in manifest.incoming {
             let file = try guardedFile(received.path, repo: repo)
@@ -5720,24 +5803,30 @@ extension LocalGitService {
             let staged = received.path.withCString { git_index_get_bypath(index, $0, 0)?.pointee }
             let stagedOID = staged?.id
             let stagedID = stagedOID.map { value -> String in var copy = value; return oidToHex(&copy) }
-            var reason = !exists || stagedID == nil ? "Protected file removed" : ""
+            var reason = !exists || stagedID == nil ? "This file was deleted" : ""
             var removed: [String] = []
             if exists, stagedID == received.expected, try workingBlobID(received.path, repo: repo) == received.expected { continue }
             if received.path.lowercased().hasSuffix(".md") {
-                do {
-                    let expected = try ProtectedNoteText.decode(blobBytes(repo: repo, identifier: received.expected))
-                    let current = exists ? try ProtectedNoteText.decode(Data(contentsOf: file)) : ""
-                    let stagedText = try stagedID.map { try ProtectedNoteText.decode(blobBytes(repo: repo, identifier: $0)) } ?? ""
-                    for candidate in [current, stagedText] {
-                        let missing = ProtectedNoteText.missing(expected: expected, current: candidate)
-                        var counts: [String: Int] = [:], seen: [String: Int] = [:]
-                        for line in removed { counts[line, default: 0] += 1 }
-                        for line in missing { seen[line, default: 0] += 1; if seen[line, default: 0] > counts[line, default: 0] { removed.append(line) } }
-                    }
-                    if !removed.isEmpty { reason = "Protected text removed or replaced" }
-                } catch { reason = "Protected Markdown could not be assessed" }
-            } else if exists, let previous = received.previous, previous != received.expected {
-                if try workingBlobID(received.path, repo: repo) == previous || stagedID == previous { reason = "Protected file reverted" }
+                // A removed note keeps its reason; an edited note is judged
+                // by the shape of the edit, never by the fact of it.
+                if reason.isEmpty {
+                    do {
+                        let expected = try ProtectedNoteText.decode(blobBytes(repo: repo, identifier: received.expected))
+                        let previous = try received.previous.map { try ProtectedNoteText.decode(blobBytes(repo: repo, identifier: $0)) }
+                        let current = try ProtectedNoteText.decode(Data(contentsOf: file))
+                        let stagedText = try stagedID.map { try ProtectedNoteText.decode(blobBytes(repo: repo, identifier: $0)) } ?? current
+                        for candidate in [current, stagedText] {
+                            guard let loss = ProtectedNoteText.loss(expected: expected, previous: previous, current: candidate) else { continue }
+                            reason = loss.kind.rawValue
+                            removed = loss.removed
+                            break
+                        }
+                    } catch { reason = "This note could not be read safely" }
+                }
+            } else if exists, !received.path.hasPrefix(".obsidian/"), let previous = received.previous, previous != received.expected {
+                // Settings files are rewritten by Obsidian constantly; the
+                // newer value simply wins (SYNC_RULES.md, rule B).
+                if try workingBlobID(received.path, repo: repo) == previous || stagedID == previous { reason = "This file went back to an older version" }
             }
             if !reason.isEmpty {
                 paths.insert(received.path)

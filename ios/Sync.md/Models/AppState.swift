@@ -173,6 +173,9 @@ final class AppState {
     var diffByRepo: [UUID: UnifiedDiffResult] = [:]
     var branchesByRepo: [UUID: BranchInventory] = [:]
     var safetyReviewByRepo: [UUID: SyncSafetyReview] = [:]
+    /// Choices made on the conflict card survive closing the sheet, so a
+    /// half-finished review never starts over.
+    var conflictChoiceMemory: [String: [Int: ConflictMergeDraft.Choice]] = [:]
     var conflictSessionByRepo: [UUID: ConflictSession] = [:]
     var commitHistoryByRepo: [UUID: [GitCommitSummary]] = [:]
     var commitHistoryHasMoreByRepo: [UUID: Bool] = [:]
@@ -2119,9 +2122,9 @@ final class AppState {
 
     nonisolated static func conflictChoiceMessage(count: Int) -> String {
         switch count {
-        case 0: "Combining needs your choice between the phone and server copies."
-        case 1: "1 note needs your choice between the phone and server copies."
-        default: "\(count) notes need your choice between the phone and server copies."
+        case 0: "Your choice is needed to finish combining. Nothing is lost."
+        case 1: "1 file needs your choice. Nothing is lost."
+        default: "\(count) files need your choice. Nothing is lost."
         }
     }
 

@@ -316,6 +316,11 @@ final class VaultBridgeSyncCoordinator {
                 info = try await state.inspectRepositoryForVaultBridge(repoID: repoID)
             }
             if session.isActive {
+                DebugLogger.shared.warning(
+                    "vaultbridge",
+                    "Combining paused for a choice",
+                    detail: "kind=\(session.kind.rawValue) files=\(session.unmergedPaths.count)"
+                )
                 await stopForAttention(Self.attentionMessage(for: session))
                 return
             }
@@ -494,6 +499,13 @@ final class VaultBridgeSyncCoordinator {
         } catch let error as LocalGitError {
             if case .suspiciousChanges(let review) = error {
                 state.safetyReviewByRepo[repoID] = review
+                // Reasons and counts only: never paths or note text.
+                let reasons = Set((review.details ?? []).map(\.reason)).sorted().joined(separator: "; ")
+                DebugLogger.shared.warning(
+                    "vaultbridge",
+                    "Saving paused for a check",
+                    detail: "files=\(review.paths.count) reasons=\(reasons.isEmpty ? "many files deleted at once" : reasons)"
+                )
                 await stopForAttention(error.localizedDescription)
             } else if case .authenticationFailed = error {
                 await stopForAttention("Sign in again to finish uploading. Your saved work stays on this iPhone.")

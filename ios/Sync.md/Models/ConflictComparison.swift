@@ -67,7 +67,7 @@ struct ConflictComparison: Sendable {
 
 /// A preview only: independent edits are combined using the common ancestor;
 /// overlapping edits still require a choice before the user explicitly saves.
-struct ConflictMergeDraft: Sendable {
+nonisolated struct ConflictMergeDraft: Sendable {
     enum Choice: String, CaseIterable, Sendable {
         case phone = "iPhone", server = "Server", both = "Both"
 
@@ -87,6 +87,8 @@ struct ConflictMergeDraft: Sendable {
         let phone: [String]
         let server: [String]
         let shared: Bool
+        /// The passage before either device changed it; nil without a common ancestor.
+        var ancestor: [String]? = nil
     }
     let blocks: [Block]
     var changes: [Block] { blocks.filter { !$0.shared } }
@@ -211,7 +213,7 @@ struct ConflictMergeDraft: Sendable {
             } else if right == before {
                 append(left, left, shared: true)
             } else {
-                append(left, right, shared: false)
+                result.append(Block(id: result.count, phone: left, server: right, shared: false, ancestor: before))
             }
             cursor = range.upperBound
         }

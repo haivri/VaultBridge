@@ -1,5 +1,8 @@
 import SwiftUI
 
+/// The rare stop before saving (SYNC_RULES.md, rule A): a note went back to
+/// an older version, lost most of its text, or was deleted after it arrived.
+/// Keeping what is on the phone is the ordinary answer, so it is never red.
 struct SafetyReviewView: View {
     @Environment(AppState.self) private var state
     @Environment(VaultBridgeSyncCoordinator.self) private var coordinator
@@ -7,34 +10,72 @@ struct SafetyReviewView: View {
     let repoID: UUID
     @State private var busy = false
     @State private var failure: String?
+    @State private var confirmRestore = false
+
     var body: some View {
-        List {
-            Section {
-                Text("These changes could remove recently received work or a large group of files. Previous saved versions are protected.")
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
                 if let review = state.safetyReviewByRepo[repoID] {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(review.paths.count == 1 ? "Check this file" : "Check \(review.paths.count) files")
+                            .font(.title2.weight(.bold)).accessibilityIdentifier("safety.title")
+                        Label("Nothing is lost. Saving is paused until you choose.", systemImage: "checkmark.shield")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Text("If you meant this change, keep it. If not, bring back the version from your other device.")
+                        .font(.body).fixedSize(horizontal: false, vertical: true)
                     ForEach(review.paths, id: \.self) { path in
+                        let detail = review.details?.first(where: { $0.path == path })
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(path).font(.headline).textSelection(.enabled)
-                            if let detail = review.details?.first(where: { $0.path == path }) {
-                                Text(detail.reason).font(.caption)
-                                Text(detail.removed.joined(separator: "\n")).textSelection(.enabled)
+                            Text(((path as NSString).lastPathComponent as NSString).deletingPathExtension).font(.headline)
+                            Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            Text(detail?.reason ?? "Many files were deleted at once").font(.subheadline)
+                            if let removed = detail?.removed, !removed.isEmpty {
+                                Text("GONE FROM THIS IPHONE").font(.caption2.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 4)
+                                Text(removed.prefix(12).joined(separator: "\n") + (removed.count > 12 ? "\n… and \(removed.count - 12) more lines" : ""))
+                                    .font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                                    .background(Color(.tertiarySystemGroupedBackground)).clipShape(RoundedRectangle(cornerRadius: 10))
+                                    .textSelection(.enabled)
                             }
                             if path.lowercased().hasSuffix(".md") {
-                                NavigationLink("Choose text to restore") { RecoveryNoteVersionsView(repoID: repoID, path: path) }
+                                NavigationLink("Pick lines to bring back") { RecoveryNoteVersionsView(repoID: repoID, path: path) }
+                                    .font(.subheadline)
                             }
                         }
+                        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemGroupedBackground)).clipShape(RoundedRectangle(cornerRadius: 16))
                     }
-                    Text("Whole-file restoration replaces newer text and checkboxes. Current files are backed up first.").font(.caption)
-                    Button("Restore whole files") { apply(review, approve: false) }
-                    Button("Apply these exact changes", role: .destructive) { apply(review, approve: true) }
+                    VStack(spacing: 10) {
+                        Button { apply(review, approve: true) } label: {
+                            Text("Keep what’s on this iPhone").font(.body.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 48)
+                        }
+                        .buttonStyle(.borderedProminent).accessibilityIdentifier("safety.keep")
+                        Button { confirmRestore = true } label: {
+                            Text("Bring back the other device’s version").font(.body.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 48)
+                        }
+                        .buttonStyle(.bordered).tint(.primary).accessibilityIdentifier("safety.restore")
+                    }
+                } else if !busy {
+                    Label("Nothing needs checking", systemImage: "checkmark.circle").font(.title3)
                 }
-                if let failure { Text(failure).foregroundStyle(.red) }
-                if busy { ProgressView() }
-            }.disabled(busy)
+                if let failure { Text(failure).foregroundStyle(.secondary) }
+                if busy { ProgressView().frame(maxWidth: .infinity) }
+            }
+            .padding(20)
         }
-        .navigationTitle("Review changes")
-        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done for now") { dismiss() } } }
+        .background(Color(.systemGroupedBackground))
+        .disabled(busy)
+        .navigationTitle("Before saving")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Later") { dismiss() } } }
+        .confirmationDialog("Bring back the other device’s version?", isPresented: $confirmRestore, titleVisibility: .visible) {
+            Button("Bring it back") { if let review = state.safetyReviewByRepo[repoID] { apply(review, approve: false) } }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("This replaces what is on this iPhone for these files. A backup of the current text is kept first.")
+        }
     }
+
     private func apply(_ review: SyncSafetyReview, approve: Bool) {
         busy = true
         Task {

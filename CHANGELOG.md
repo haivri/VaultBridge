@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.0
+
+- Save ordinary edits to notes received from another device without a review. Rewording and ticking a line no longer raises "Human review needed".
+- Pause before saving only when a note goes back to an older version, loses most of its text, a received file is deleted, or many files are deleted at once. Protection ends once the iPhone saves its own version.
+- Combine safe overlaps automatically: adjacent lines, a tick plus a rewording, lines added at the same place, notes created on both devices, and Obsidian settings key by key.
+- Replace the conflict review with one card: before, this iPhone and the other device with changed words marked, three equal buttons, and no confirm step. The detailed tools remain under More options.
+- Keep this iPhone's text in a note while a choice is pending instead of conflict markers.
+- Record the reason and file count of a paused sync in the debug log.
+- Document the shared rules in SYNC_RULES.md.
+
 ## 1.3.0
 
 - Select iPhone, Server, or both by tapping version cards; revise choices before saving.

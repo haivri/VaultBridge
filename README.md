@@ -64,20 +64,20 @@ appears only after a fresh check confirms the same commit on the phone and
 server, a clean working copy, and hydrated attachments. Offline saves remain
 local; automatic retries back off. iOS controls when background work can run.
 
-Conflicts open the actual files from the main screen. Compare phone and server
-versions, see differing Obsidian settings, choose a copy or **Merge into one file**, then
-**Save and finish syncing**. Both histories remain protected. A choice cannot
-silently overwrite edits made while its preview was open. Single-file merging uses
-the shared ancestor to include independent edits and asks for a choice where edits
-overlap. **Vault Settings → Conflict Review → Preferred result** defaults to
-**Merge into one file**. Choose **Keep two separate files** to offer a separate
-server copy first for eligible conflicts. This preference changes the primary
-review action; it never resolves a conflict automatically. Creating two separate
-files remains a distinct, explicitly labeled action.
+Edits that fit together are combined automatically, following
+[SYNC_RULES.md](SYNC_RULES.md): changes on different lines, a tick plus a
+rewording, lines both devices added, and Obsidian settings all combine with no
+question. When both devices reworded the same line, one card shows the text
+before and on each device with the changed words marked. Tap **Keep iPhone’s**,
+**Keep other’s** or **Keep both**; the last choice saves and uploads by itself.
+Both histories remain protected, and the note never shows conflict markers.
+**More options** keeps the detailed tools: whole-file choices, manual editing
+and separate files.
 
-Recently received files that disappear or revert, and unusually large deletion
-batches, pause for review. Restore the protected files or approve the exact
-changes shown. **Recover previous work** is available outside Git tools and
+Ordinary editing of a note that arrived from another device saves without a
+prompt. A save pauses only when a note goes back to an older version, loses
+most of its text, a received file is deleted, or many files are deleted at
+once. Keep what is on the iPhone or bring back the other device's version. **Recover previous work** is available outside Git tools and
 restores an individual file while protecting its current bytes first.
 
 ## Requirements
@@ -145,3 +145,11 @@ updates, uploading, and final verification. It reports actual workflow stages,
 not a transfer percentage or a prediction of time remaining. Verification remains
 in progress until files and attachment backups are checked. Interrupted or failed
 runs never display a completed bar.
+
+## Frictionless sync (1.4.0)
+
+Sections above that describe 1.2.0 and 1.3.0 review prompts are superseded by
+[SYNC_RULES.md](SYNC_RULES.md). Editing a received note no longer asks for
+review, protection ends once the iPhone saves its own version, and safe
+combinations finish without the review screen. The debug log records why a
+sync paused (reason and file count only).

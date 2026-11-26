@@ -84,7 +84,7 @@ struct VaultView: View {
         .sheet(isPresented: $showCommitSheet) { GitControlSheet(repoID: repoID) }
         .sheet(isPresented: $showRecovery) { NavigationStack { FileRecoveryView(repoID: repoID) } }
         .sheet(isPresented: $showSafetyReview) { NavigationStack { SafetyReviewView(repoID: repoID) } }
-        .sheet(isPresented: $showReview) { NavigationStack { ConflictReviewView(repoID: repoID) } }
+        .sheet(isPresented: $showReview) { NavigationStack { ConflictCardView(repoID: repoID) } }
         .sheet(isPresented: $showSettings) { VaultBridgeRepoSettingsView(repoID: repoID) }
         .navigationDestination(for: DiffDestination.self) { dest in
             FileDiffView(repoID: dest.repoID, path: dest.path)
@@ -411,7 +411,7 @@ struct VaultView: View {
                     Text(statusExplanation).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Button { performPrimaryAction() } label: {
-                    Label(state.safetyReviewByRepo[repoID] != nil ? "Review unexpected changes" : conflictedFileCount > 0 ? "Review \(conflictedFileCount) file\(conflictedFileCount == 1 ? "" : "s")" : "Sync now", systemImage: primaryAction.systemImage)
+                    Label(state.safetyReviewByRepo[repoID] != nil ? "Check before saving" : conflictedFileCount > 0 ? "Choose for \(conflictedFileCount) file\(conflictedFileCount == 1 ? "" : "s")" : "Sync now", systemImage: primaryAction.systemImage)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -493,7 +493,7 @@ struct VaultView: View {
     private var savedVersionsDescription: String {
         if coordinatorStatus.isRunning { return "Sync in progress; the result is not verified yet" }
         if conflictedFileCount > 0 { return "Waiting for your choices" }
-        if state.safetyReviewByRepo[repoID] != nil { return "Unexpected changes need review" }
+        if state.safetyReviewByRepo[repoID] != nil { return "Waiting for a quick check" }
         if verifiedComplete { return "Phone and server matched at the last full verification" }
         switch syncState {
         case .ahead: return "Saved on this iPhone; waiting to upload"

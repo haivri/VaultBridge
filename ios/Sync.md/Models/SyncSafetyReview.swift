@@ -41,6 +41,75 @@ nonisolated enum ProtectedNoteText {
             return true
         }
     }
+
+    /// Ordinary editing is never a loss: Git keeps the received version, so
+    /// rewording, ticking, unticking, moving, or deleting a few lines saves
+    /// silently. Only two shapes stop for a person (SYNC_RULES.md, rule A):
+    /// the note went back to what it was before the other device's work
+    /// arrived, or most of it vanished with nothing put in its place.
+    enum Loss: String, Sendable {
+        case wentBack = "This note went back to an older version"
+        case mostlyRemoved = "Most of this note was removed"
+    }
+
+    /// Non-empty lines as a reader compares them: trailing spaces are not
+    /// text, and a task's tick is not wording.
+    private static func content(_ text: String) -> [String] {
+        lines(text).compactMap { line in
+            var end = line.endIndex
+            while end > line.startIndex, line[line.index(before: end)] == " " || line[line.index(before: end)] == "\t" {
+                end = line.index(before: end)
+            }
+            let trimmed = String(line[..<end])
+            if trimmed.isEmpty { return nil }
+            return MarkdownTaskLine(trimmed)?.identity ?? trimmed
+        }
+    }
+
+    /// Two lines share at least half of their words.
+    private static func similar(_ a: String, _ b: String) -> Bool {
+        func words(_ line: String) -> Set<String> {
+            Set(line.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        }
+        let x = words(a), y = words(b), shared = x.intersection(y).count
+        return shared > 0 && shared * 2 >= x.union(y).count
+    }
+
+    /// Lines of `wanted` absent from `text`, compared as a multiset.
+    private static func absent(_ wanted: [String], from text: [String]) -> [String] {
+        var counts: [String: Int] = [:]
+        for line in text { counts[line, default: 0] += 1 }
+        return wanted.filter { line in
+            if counts[line, default: 0] > 0 { counts[line, default: 0] -= 1; return false }
+            return true
+        }
+    }
+
+    static func loss(expected: String, previous: String?, current: String) -> (kind: Loss, removed: [String])? {
+        let received = content(expected), now = content(current)
+        guard received != now else { return nil }
+        if let previous, previous != expected {
+            let before = content(previous)
+            // What the other device contributed when this note arrived.
+            let contributed = absent(received, from: before)
+            // A stale editor buffer saved over the note has this exact shape:
+            // everything the older version had is still here, and everything
+            // the other device added is gone. Ticks and new typing on top of
+            // the stale text do not hide it.
+            // A contributed line that was reworded here is an edit, not a
+            // dropped line.
+            let fresh = absent(absent(now, from: before), from: received)
+            let gone = absent(contributed, from: now).filter { line in !fresh.contains { similar(line, $0) } }
+            if !contributed.isEmpty,
+               gone.count == contributed.count,
+               absent(before, from: now).isEmpty {
+                return (.wentBack, contributed)
+            }
+        }
+        let shrink = received.count - now.count
+        if shrink >= 10, now.count * 2 <= received.count { return (.mostlyRemoved, absent(received, from: now)) }
+        return nil
+    }
 }
 
 struct NoteRecoveryPreview: Sendable {

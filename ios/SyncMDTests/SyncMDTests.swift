@@ -135,19 +135,12 @@ final class SyncMDTests: XCTestCase {
         try await phone.stageAll()
         _ = try await commitLocalFixtureChanges(using: phone, message: "Phone updates")
         try await phone.fetchRemote(pat: "")
-        do {
-            _ = try await phone.mergeBranch(name: "origin/main", authorName: "Test", authorEmail: "test@example.invalid")
-            XCTFail("Adjacent edits should enter conflict review")
-        } catch LocalGitError.mergeConflictsDetected { }
-        let detail = try await phone.conflictDetail(path: "Daily.md")
-        func text(_ side: ConflictFileSide?) throws -> String {
-            try XCTUnwrap(side?.content.flatMap { String(data: $0, encoding: .utf8) })
-        }
-        let draft = ConflictMergeDraft(phone: try text(detail.ours), server: try text(detail.theirs), ancestor: try text(detail.ancestor))
-        let merged = try XCTUnwrap(draft.result(choices: [:]))
-        XCTAssertEqual(merged, f.merged)
-        try await phone.resolveConflictWithContent(path: detail.lookupPath, content: Data(merged.utf8), additionalPathsToRemove: [])
-        _ = try await phone.completeMerge(message: "Merge one file", authorName: "Test", authorEmail: "test@example.invalid")
+        // Adjacent edits fit together, so the combine finishes with no review.
+        let combined = try await phone.mergeBranch(name: "origin/main", authorName: "Test", authorEmail: "test@example.invalid")
+        XCTAssertEqual(combined.kind, .mergeCommitted)
+        let session = try await phone.conflictSession()
+        XCTAssertFalse(session.isActive)
+        XCTAssertEqual(try String(contentsOf: phoneURL.appendingPathComponent("Daily.md"), encoding: .utf8), f.merged)
         try await phone.pushCurrentBranch(pat: "")
         let verify = LocalGitService(localURL: verifyURL)
         _ = try await verify.clone(remoteURL: remote.path, pat: "")
@@ -1311,7 +1304,7 @@ final class SyncMDTests: XCTestCase {
 
         let status = coordinator.status(for: fixture.repoConfig.id)
         XCTAssertEqual(status.phase, .attention)
-        XCTAssertEqual(status.message, "2 notes need your choice between the phone and server copies.")
+        XCTAssertEqual(status.message, "2 files need your choice. Nothing is lost.")
         XCTAssertEqual(fixture.repository.pushCurrentBranchCallCount, 0)
         XCTAssertFalse(state.showError)
     }
@@ -5420,7 +5413,7 @@ final class SyncMDTests: XCTestCase {
         let state = AppState(loadPersistedState: false)
         try await SyncSafetyUIFixture.prepare(state)
         let repo = try XCTUnwrap(state.repos.first)
-        let loaded = await state.loadConflictDetail(repoID: repo.id, path: ".obsidian/app.json")
+        let loaded = await state.loadConflictDetail(repoID: repo.id, path: "Note.md")
         let detail = try XCTUnwrap(loaded)
         await state.resolveConflictFile(repoID: repo.id, path: detail.lookupPath, strategy: .theirs, expected: detail)
         let coordinator = VaultBridgeSyncCoordinator()
@@ -8614,6 +8607,103 @@ extension SyncMDTests {
         XCTAssertEqual(ProtectedNoteText.missing(expected: "a\nb\n", current: "b\r\na"), [])
         XCTAssertEqual(ProtectedNoteText.missing(expected: "- [ ] shower\n", current: "- [x] shower\n"), [])
         XCTAssertThrowsError(try ProtectedNoteText.decode(Data([0xff])))
+    }
+
+    func testOrdinaryEditsToAReceivedNoteNeverAskButGoingBackDoes() {
+        let received = "# Routines\n- [ ] 🫁 CPAP previous night?\n- [ ] Compliant?\n"
+        // The exact edit that stopped the phone: reword and tick one line, tick the next.
+        XCTAssertNil(ProtectedNoteText.loss(expected: received, previous: nil, current: "# Routines\n- [x] 🫁 No CPAP previous night?\n- [x] Compliant?\n"))
+        let older = "heading\ncontext\n- [ ] shower\n", newer = "heading\nFinished at 12:00\ncontext\n- [ ] shower\n"
+        for current in [
+            "heading\nFinished at 12:30\ncontext\n- [x] shower\n",
+            "heading\nFinished at 12:00\n- [ ] shower\n",
+            "context\nheading\nFinished at 12:00\n- [x] shower  \n",
+            newer.replacingOccurrences(of: "\n", with: "\r\n"),
+        ] { XCTAssertNil(ProtectedNoteText.loss(expected: newer, previous: older, current: current), current) }
+        for current in [older, "heading\ncontext\n- [x] shower\n", "heading\ncontext\n- [x] shower\nnew typing\n"] {
+            let loss = ProtectedNoteText.loss(expected: newer, previous: older, current: current)
+            XCTAssertEqual(loss?.kind, .wentBack, current)
+            XCTAssertEqual(loss?.removed, ["Finished at 12:00"])
+        }
+        XCTAssertNil(ProtectedNoteText.loss(expected: "- [x] task\n", previous: "- [ ] task\n", current: "- [ ] task\n"))
+        let long = (0..<24).map { "line \($0)" }.joined(separator: "\n")
+        XCTAssertEqual(ProtectedNoteText.loss(expected: long, previous: nil, current: "line 0\nline 1\n")?.kind, .mostlyRemoved)
+        XCTAssertNil(ProtectedNoteText.loss(expected: long, previous: nil, current: long.replacingOccurrences(of: "line", with: "entry")))
+    }
+
+    func testSafeCombinationsNeedNoChoiceAndWordingClashesDo() throws {
+        for (base, phone, server, expected) in [
+            ("- [ ] task\n", "- [x] task\n", "- [-] task\n", "- [x] task\n"),
+            ("- [ ] task\n", "- [x] task\n", "- [ ] task today\n", "- [x] task today\n"),
+            ("log\n", "log\nphone line\n", "log\nserver line\n", "log\nserver line\nphone line\n"),
+            ("a\nb\n", "a  \nB\n", "a\nb\n", "a  \nB\n"),
+            ("one\ntwo\n", "ONE\ntwo\n", "one\nTWO\n", "ONE\nTWO\n"),
+            ("- [ ] 🫁 CPAP?\n- [ ] ok\n", "- [x] 🫁 No CPAP?\n- [x] ok\n", "- [ ] 🫁 CPAP?\n- [x] ok\n", "- [x] 🫁 No CPAP?\n- [x] ok\n"),
+        ] {
+            XCTAssertEqual(AutomaticCombine.note(base: base, phone: phone, server: server), expected, phone)
+        }
+        XCTAssertNil(AutomaticCombine.note(base: "old wording\n", phone: "phone wording\n", server: "server wording\n"))
+        // Both devices created the note: identical or one holding the other is safe.
+        XCTAssertEqual(AutomaticCombine.note(base: nil, phone: "a\nb\n", server: "a\nb\nc\n"), "a\nb\nc\n")
+        XCTAssertNil(AutomaticCombine.note(base: nil, phone: "a\nphone\n", server: "a\nserver\n"))
+        // A clash plus a safe overlap: only the clash is a question.
+        let draft = ConflictMergeDraft(phone: "# T\n- [x] Stretch for 10 minutes\n- [ ] Walk\n", server: "# T\n- [ ] Stretch for 20 minutes\n- [x] Walk\n", ancestor: "# T\n- [ ] Stretch\n- [ ] Walk\n")
+        let clashes = AutomaticCombine.clashes(in: draft)
+        XCTAssertEqual(clashes.count, 1)
+        XCTAssertNil(AutomaticCombine.compose(draft, choices: [:]))
+        XCTAssertEqual(AutomaticCombine.compose(draft, choices: [clashes[0].id: .server]), "# T\n- [ ] Stretch for 20 minutes\n- [x] Walk\n")
+    }
+
+    func testSettingsCombineKeyByKeyAndTheNewerSaveWinsAClash() throws {
+        let base = Data(#"{"a":1,"b":{"x":1,"y":1},"gone":true}"#.utf8)
+        let phone = Data(#"{"a":2,"b":{"x":5,"y":1},"gone":true,"phone":1}"#.utf8)
+        let server = Data(#"{"a":3,"b":{"x":1,"y":9},"server":1}"#.utf8)
+        func object(_ newer: Bool) throws -> NSDictionary {
+            let data = try XCTUnwrap(AutomaticCombine.settings(base: base, phone: phone, server: server, serverIsNewer: newer))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? NSDictionary)
+        }
+        XCTAssertEqual(try object(true), ["a": 3, "b": ["x": 5, "y": 9], "phone": 1, "server": 1] as NSDictionary)
+        XCTAssertEqual(try object(false), ["a": 2, "b": ["x": 5, "y": 9], "phone": 1, "server": 1] as NSDictionary)
+        XCTAssertNil(AutomaticCombine.settings(base: base, phone: Data("{ broken".utf8), server: server, serverIsNewer: true))
+    }
+
+    /// The incident: a daily note arrives from the computer, then one line is
+    /// reworded and ticked on the phone. It must save with no question, and a
+    /// later edit must not be compared with the long-gone received version.
+    func testEditingANoteReceivedFromAnotherDeviceSavesWithoutReview() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ReceivedEdit-\(UUID())")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(".obsidian"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var raw: OpaquePointer?; XCTAssertEqual(git_repository_init(&raw, root.path, 0), 0); git_repository_free(raw)
+        let service = LocalGitService(localURL: root)
+        func write(_ name: String, _ text: String) throws { try Data(text.utf8).write(to: root.appendingPathComponent(name)) }
+        try write("Readme.md", "vault\n"); try write(".obsidian/app.json", "{\"fontSize\":16,\"theme\":\"dark\"}\n"); try write("Plan.md", "# Plan\nMeet at 3pm\n")
+        try await service.stageAll(); _ = try await commitLocalFixtureChanges(using: service, message: "Base")
+        let branch = try await service.repoInfo().branch
+        try await service.createBranch(name: "computer"); try await service.switchBranch(name: "computer")
+        try write("Daily.md", "# Routines\n- [ ] 🫁 CPAP previous night?\n- [ ] Compliant?\n")
+        try write(".obsidian/app.json", "{\"fontSize\":18,\"theme\":\"dark\"}\n"); try write("Plan.md", "# Plan\nMeet at 4pm\n")
+        try await service.stageAll(); _ = try await commitLocalFixtureChanges(using: service, message: "Computer")
+        try await service.switchBranch(name: branch)
+        try write(".obsidian/app.json", "{\"fontSize\":16,\"theme\":\"light\"}\n"); try write("Plan.md", "# Plan\nMeet at 5pm\n")
+        try await service.stageAll(); _ = try await commitLocalFixtureChanges(using: service, message: "Phone")
+        // Settings combine by key; only the reworded line is a real conflict,
+        // and the note on disk keeps the phone's text with no conflict markers.
+        do { _ = try await service.mergeBranch(name: "computer", authorName: "Test", authorEmail: "test@example.invalid"); XCTFail("Wording clash needs a choice") }
+        catch LocalGitError.mergeConflictsDetected { }
+        let session = try await service.conflictSession()
+        XCTAssertEqual(session.unmergedPaths, ["Plan.md"])
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("Plan.md"), encoding: .utf8), "# Plan\nMeet at 5pm\n")
+        let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent(".obsidian/app.json"))) as? NSDictionary)
+        XCTAssertEqual(settings, ["fontSize": 18, "theme": "light"] as NSDictionary)
+        try await service.resolveConflict(path: "Plan.md", strategy: .theirs)
+        _ = try await service.completeMerge(message: "Combine", authorName: "Test", authorEmail: "test@example.invalid")
+        try write("Daily.md", "# Routines\n- [x] 🫁 No CPAP previous night?\n- [x] Compliant?\n")
+        try await service.stageAll(); _ = try await commitLocalFixtureChanges(using: service, message: "Phone edit")
+        try write("Daily.md", "# Routines\n- [x] 🫁 No CPAP previous night?\n")
+        try await service.stageAll(); _ = try await commitLocalFixtureChanges(using: service, message: "Second phone edit")
+        let info = try await service.repoInfo()
+        XCTAssertEqual(info.changeCount, 0)
     }
 
     func testPersistentIncomingProtectionReviewsPartialLossAcrossUnrelatedMergeAndRestart() async throws {

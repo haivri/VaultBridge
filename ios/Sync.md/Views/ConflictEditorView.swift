@@ -221,7 +221,7 @@ struct ConflictEditorView: View {
                 Text(String(localized: "Binary file"))
                     .font(.system(size: 14, weight: .bold, design: .monospaced))
                     .foregroundStyle(Color.brutalText)
-                Text(String(localized: "Binary content can't be combined in-app. Return to the Conflict Center and choose Keep Phone or Keep Server."))
+                Text(String(localized: "An attachment can't be combined line by line. Go back and keep this iPhone's version or the other device's."))
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Color.brutalTextMid)
             }
