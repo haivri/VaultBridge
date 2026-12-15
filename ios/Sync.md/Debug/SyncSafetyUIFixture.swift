@@ -22,6 +22,7 @@ enum SyncSafetyUIFixture {
         // Both devices reworded the same line: the one case that needs a person.
         let conflictPath = taskTest ? "Tasks.md" : "Note.md"
         let recoveryTest = ProcessInfo.processInfo.arguments.contains("-SyncRecoveryUITest")
+        let startupTest = ProcessInfo.processInfo.arguments.contains("-SyncStartupUITest")
         let settings = root.appendingPathComponent(conflictPath)
         try Data((taskTest ? "# Tasks\n- [ ] Stretch\n- [ ] Walk\n" : "# Plan\nMeet at 3pm\nBring notes\n").utf8).write(to: settings)
         // The recovery scenario needs an older version for the note to go back to.
@@ -43,7 +44,11 @@ enum SyncSafetyUIFixture {
         do { _ = try await service.mergeBranch(name: "server", authorName: "Example", authorEmail: "example@example.invalid") }
         catch LocalGitError.mergeConflictsDetected { }
         var safetyReview: SyncSafetyReview?
-        if recoveryTest {
+        if startupTest {
+            try await service.resolveConflict(path: conflictPath, strategy: .theirs)
+            _ = try await service.completeMerge(message: "Combine notes", authorName: "Example", authorEmail: "example@example.invalid")
+            try Data("Fresh writing\n".utf8).write(to: root.appendingPathComponent("New.md"))
+        } else if recoveryTest {
             try await service.resolveConflict(path: conflictPath, strategy: .theirs)
             _ = try await service.completeMerge(message: "Combine notes", authorName: "Example", authorEmail: "example@example.invalid")
             try Data("# Today\ncontext\n- [x] shower\n".utf8).write(to: root.appendingPathComponent("Today.md"))
@@ -54,7 +59,7 @@ enum SyncSafetyUIFixture {
         let bookmark = try root.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
         let repo = RepoConfig(repoURL: "https://example.invalid/practice-vault.git", branch: branch,
             authorName: "Example", authorEmail: "example@example.invalid", vaultFolderName: "Practice vault",
-            customVaultBookmarkData: bookmark, gitState: GitState(commitSHA: info.commitSHA, treeSHA: "", branch: branch, blobSHAs: [:], lastSyncDate: .distantPast), autoSyncEnabled: false)
+            customVaultBookmarkData: bookmark, gitState: GitState(commitSHA: info.commitSHA, treeSHA: "", branch: branch, blobSHAs: [:], lastSyncDate: .distantPast), autoSyncEnabled: startupTest)
         state.repos = [repo]
         if let safetyReview { state.safetyReviewByRepo[repo.id] = safetyReview }
         state.validateClonedRepos()

@@ -8,21 +8,32 @@ struct VaultSyncProgressView: View {
 
     var body: some View {
         if let stage = status.phase.stage {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    ProgressView().controlSize(.small)
-                    Text("Step \(stage.number) of 5 · \(stage.title)")
-                        .font(.subheadline.weight(.semibold))
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    Text("Step \(stage.number) of 5")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(1)
                         .accessibilityIdentifier(identifier + ".stage")
+                    ProgressView(value: Double(stage.number - 1), total: 5)
+                        .progressViewStyle(.linear)
+                        .frame(minWidth: 48)
+                        .accessibilityLabel("Sync stages completed")
+                        .accessibilityValue("\(stage.number - 1) of 5, \(stage.title) in progress")
+                        .accessibilityIdentifier(identifier)
                 }
-                ProgressView(value: Double(stage.number - 1), total: 5)
-                    .accessibilityLabel("Sync stages completed")
-                    .accessibilityValue("\(stage.number - 1) of 5; \(stage.title) in progress")
-                    .accessibilityIdentifier(identifier)
-                Text(status.message).font(.subheadline).foregroundStyle(.secondary)
-                Text(stage.number == 5 ? "Final step: checking files and attachment backups before confirming completion." : "Progress shows sync stages, not time remaining. Stages may repeat if files change.")
-                    .font(.caption).foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Text(status.message)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier(identifier + ".activity")
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .transaction { $0.animation = nil }
         }
     }
 }

@@ -31,6 +31,11 @@ struct VaultView: View {
     /// Every button on this screen keys off one busy flag so a tap can never
     /// start a second workflow while the automatic one is between steps.
     private var isBusy: Bool { state.isSyncing || syncCoordinator.isSyncingAll || coordinatorStatus.isRunning }
+    // Sync-all also covers setup and teardown. In a single vault those
+    // moments should keep the current status instead of flashing a queue.
+    private var waitingForAnotherVault: Bool {
+        isBusy && !coordinatorStatus.isRunning && !isThisRepoSyncing && state.repos.count > 1
+    }
 
     private var callbackResult: CallbackResultState? {
         guard let result = state.callbackResult, result.repoID == repoID else { return nil }
@@ -198,7 +203,7 @@ struct VaultView: View {
                 if let shelteredEdits {
                     shelteredEditsCard(shelteredEdits)
                 }
-                TimelineView(.periodic(from: .now, by: 15)) { _ in syncCard }
+                syncCard
                 if !statusEntries.isEmpty {
                     changedFilesCard
                 }
@@ -216,7 +221,6 @@ struct VaultView: View {
             .padding(.horizontal, 16)
             .padding(.top, 12)
             .padding(.bottom, 40)
-            .animation(.easeInOut(duration: 0.25), value: isBusy)
             .animation(.easeInOut(duration: 0.25), value: callbackResult)
         }
         .scrollIndicators(.hidden)
@@ -400,16 +404,9 @@ struct VaultView: View {
                 Label(localSafetyTitle, systemImage: conflictedFileCount > 0 ? "doc.badge.ellipsis" : verifiedComplete ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath")
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(verifiedComplete ? Color.brutalSuccess : .primary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("vault.saveStatus")
-                if isBusy {
-                    if coordinatorStatus.isRunning {
-                        VaultSyncProgressView(status: coordinatorStatus, identifier: "vault.syncProgress")
-                    } else {
-                        HStack { ProgressView(); Text(progressText) }
-                    }
-                } else {
-                    Text(statusExplanation).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
+                syncStatusBody
                 Button { performPrimaryAction() } label: {
                     Label(state.safetyReviewByRepo[repoID] != nil ? "Check before saving" : conflictedFileCount > 0 ? "Choose for \(conflictedFileCount) file\(conflictedFileCount == 1 ? "" : "s")" : "Sync now", systemImage: primaryAction.systemImage)
                         .frame(maxWidth: .infinity)
@@ -419,11 +416,32 @@ struct VaultView: View {
                 .disabled(isBusy)
                 .accessibilityIdentifier("vault.nextAction")
                 DisclosureGroup("Sync details", isExpanded: $showProof) {
-                    syncDetails
+                    TimelineView(.periodic(from: .now, by: 15)) { _ in syncDetails }
                 }
                 .font(.subheadline)
             }
         }
+    }
+
+    // The old explanation and the new step must never cross-fade in the
+    // same space. Only the idle text and expanded dates need a timer.
+    private var syncStatusBody: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if coordinatorStatus.isRunning {
+                VaultSyncProgressView(status: coordinatorStatus, identifier: "vault.syncProgress")
+            } else if isThisRepoSyncing || waitingForAnotherVault {
+                HStack(alignment: .firstTextBaseline) {
+                    ProgressView().controlSize(.small)
+                    Text(progressText)
+                }
+            } else {
+                TimelineView(.periodic(from: .now, by: 15)) { _ in
+                    Text(statusExplanation).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .transaction { $0.animation = nil }
     }
 
     private var verifiedComplete: Bool {
@@ -445,9 +463,8 @@ struct VaultView: View {
     }
 
     private var progressText: String {
-        if coordinatorStatus.isRunning { return coordinatorStatus.message }
-        if isThisRepoSyncing, !state.syncProgress.isEmpty { return state.syncProgress }
-        return "Waiting for another vault to finish"
+        if waitingForAnotherVault { return "Waiting for another vault to finish" }
+        return state.syncProgress.isEmpty ? "Preparing to sync" : state.syncProgress
     }
 
     private func toneColor(_ tone: PullOutcomeKind.Tone) -> Color {
@@ -463,7 +480,7 @@ struct VaultView: View {
     private var localSafetyTitle: String {
         if conflictedFileCount > 0 { return "\(conflictedFileCount) file\(conflictedFileCount == 1 ? "" : "s") need\(conflictedFileCount == 1 ? "s" : "") your choice" }
         if coordinatorStatus.isRunning || isThisRepoSyncing { return "Syncing your work" }
-        if isBusy { return "Waiting to sync this vault" }
+        if waitingForAnotherVault { return "Waiting to sync this vault" }
         if let review = state.safetyReviewByRepo[repoID] {
             return review.paths.count == 1 ? "Check one file before saving" : "Check \(review.paths.count) files before saving"
         }
@@ -478,6 +495,10 @@ struct VaultView: View {
 
     private var syncDetails: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if coordinatorStatus.isRunning {
+                Text("The bar tracks completed steps. A step may repeat if files change.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             detailRow("Changes on this iPhone", value: "\(changeCount) file\(changeCount == 1 ? "" : "s") waiting for a local save")
             detailRow("Saved versions", value: savedVersionsDescription)
             detailDate("Last local save made by VaultBridge", date: repo?.gitState.localCheckpointDate)

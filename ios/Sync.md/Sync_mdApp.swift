@@ -30,7 +30,12 @@ struct VaultBridgeApp: App {
                 .task {
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("-SyncSafetyUITest") && appState.repos.isEmpty {
-                        do { try await SyncSafetyUIFixture.prepare(appState) }
+                        do {
+                            try await SyncSafetyUIFixture.prepare(appState)
+                            if ProcessInfo.processInfo.arguments.contains("-SyncStartupUITest") {
+                                await syncCoordinator.syncAll(using: appState, automatic: true)
+                            }
+                        }
                         catch { appState.showError(message: "Synthetic review setup failed: " + error.localizedDescription) }
                     }
                     #endif

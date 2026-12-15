@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.3
+
+- Keep the step count and progress bar together, with the current activity on its own line. Longer messages wrap as text size increases.
+- Switch directly between the saved status and live progress when sync starts or finishes. The progress explanation now lives under Sync details.
+
 ## 1.4.2
 
 - Recognize unique moves of received files, including attachments whose full contents match their Git LFS hashes. Check the destination again before committing.

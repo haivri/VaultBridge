@@ -69,6 +69,45 @@ final class SyncMDUITests: XCTestCase {
         wait(for: [expectation(for: NSPredicate(format: "label == 'Sync now' AND hittable == true"), evaluatedWith: next)], timeout: 30)
     }
 
+    func testStartupSyncLayout() {
+        checkStartupSyncLayout()
+    }
+
+    func testStartupSyncLayoutWithLargeText() {
+        checkStartupSyncLayout(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"])
+    }
+
+    private func checkStartupSyncLayout(_ arguments: [String] = []) {
+        let app = XCUIApplication()
+        app.launchArguments = ["-SyncSafetyUITest", "-SyncStartupUITest", "-SyncProgressUITest"] + arguments
+        app.launch()
+        let stage = app.staticTexts["vault.syncProgress.stage"]
+        let title = app.staticTexts["vault.saveStatus"]
+        let activity = app.staticTexts["vault.syncProgress.activity"]
+        let bar = app.progressIndicators["vault.syncProgress"]
+        let action = app.buttons["vault.nextAction"]
+        XCTAssertTrue(stage.waitForExistence(timeout: 10))
+        attach(app, "Initial sync")
+        for number in [3, 5] {
+            let predicate = NSPredicate(format: "label == %@", "Step \(number) of 5")
+            wait(for: [expectation(for: predicate, evaluatedWith: stage)], timeout: 15)
+            attach(app, "Step \(number)")
+            let stepFrame = stage.frame
+            let barFrame = bar.frame
+            let activityFrame = activity.frame
+            XCTAssertLessThanOrEqual(title.frame.maxY, min(stepFrame.minY, barFrame.minY))
+            XCTAssertLessThanOrEqual(stepFrame.maxX, barFrame.minX)
+            XCTAssertLessThanOrEqual(max(stepFrame.maxY, barFrame.maxY), activityFrame.minY)
+            XCTAssertLessThanOrEqual(activityFrame.maxY, action.frame.minY)
+            XCTAssertFalse(action.isEnabled)
+        }
+        XCTAssertTrue(app.staticTexts["All saved — you’re all set"].waitForExistence(timeout: 15))
+        XCTAssertFalse(stage.exists)
+        XCTAssertFalse(activity.exists)
+        XCTAssertTrue(action.isEnabled)
+        attach(app, "Finished")
+    }
+
     func testLaunch() {
         let app = XCUIApplication()
         app.launch()
