@@ -538,8 +538,10 @@ struct VaultView: View {
 
     private var syncDetails: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if coordinatorStatus.isRunning {
-                Text("The bar tracks completed steps. A step may repeat if files change.")
+            if coordinatorStatus.isRunning, let stage = coordinatorStatus.phase.stage {
+                detailRow("Now", value: "Step \(stage.number) of 5: \(coordinatorStatus.message)")
+                    .accessibilityIdentifier("vault.syncProgress.step")
+                Text("A step may repeat if files change while it runs.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             detailRow("Changes on this iPhone", value: "\(changeCount) file\(changeCount == 1 ? "" : "s") waiting for a local save")

@@ -87,6 +87,10 @@ struct VaultBridgeSyncStatus: Equatable, Sendable {
     var message: String = "Ready"
     var date: Date?
     var retrySuggested = false
+    /// When the current step began, and a number that stays the same for the
+    /// whole run: together they pick the playful word shown while working.
+    var stageStarted: Date?
+    var runSeed = 0
 
     var isRunning: Bool {
         switch phase {
@@ -712,7 +716,15 @@ final class VaultBridgeSyncCoordinator {
 
     private func update(repo: RepoConfig, phase: VaultBridgeSyncPhase, message: String, retrySuggested: Bool = false, verifiedAt: Date? = nil) async {
         let now = Date()
-        statusByRepo[repo.id] = VaultBridgeSyncStatus(phase: phase, message: message, date: verifiedAt ?? now, retrySuggested: retrySuggested)
+        let previous = statusByRepo[repo.id]
+        // A step that reports twice keeps its clock, so its word stays put.
+        let sameStep = phase.stage != nil && previous?.phase.stage?.number == phase.stage?.number
+            && SyncWhimsy.pool(for: phase) == previous.flatMap { SyncWhimsy.pool(for: $0.phase) }
+        statusByRepo[repo.id] = VaultBridgeSyncStatus(
+            phase: phase, message: message, date: verifiedAt ?? now, retrySuggested: retrySuggested,
+            stageStarted: phase.stage == nil ? nil : (sameStep ? previous?.stageStarted : nil) ?? now,
+            runSeed: runIDByRepo[repo.id]?.hashValue ?? 0
+        )
         runClockByRepo[repo.id]?.enter(phase.timingName)
         #if DEBUG
         // Give UI tests time to observe real stage transitions in the disposable vault.

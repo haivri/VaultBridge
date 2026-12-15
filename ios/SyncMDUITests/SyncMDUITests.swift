@@ -81,31 +81,60 @@ final class SyncMDUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-SyncSafetyUITest", "-SyncStartupUITest", "-SyncProgressUITest"] + arguments
         app.launch()
-        let stage = app.staticTexts["vault.syncProgress.stage"]
+        // One line while working: a spinner and a playful word. The plain
+        // step is what VoiceOver reads, and what this test follows.
+        let progress = app.descendants(matching: .any)["vault.syncProgress"]
         let title = app.staticTexts["vault.saveStatus"]
-        let activity = app.staticTexts["vault.syncProgress.activity"]
-        let bar = app.progressIndicators["vault.syncProgress"]
         let action = app.buttons["vault.nextAction"]
-        XCTAssertTrue(stage.waitForExistence(timeout: 10))
+        XCTAssertTrue(progress.waitForExistence(timeout: 10))
         attach(app, "Initial sync")
         for number in [3, 5] {
-            let predicate = NSPredicate(format: "label == %@", "Step \(number) of 5")
-            wait(for: [expectation(for: predicate, evaluatedWith: stage)], timeout: 15)
+            let predicate = NSPredicate(format: "value == %@", "Step \(number) of 5")
+            wait(for: [expectation(for: predicate, evaluatedWith: progress)], timeout: 15)
             attach(app, "Step \(number)")
-            let stepFrame = stage.frame
-            let barFrame = bar.frame
-            let activityFrame = activity.frame
-            XCTAssertLessThanOrEqual(title.frame.maxY, min(stepFrame.minY, barFrame.minY))
-            XCTAssertLessThanOrEqual(stepFrame.maxX, barFrame.minX)
-            XCTAssertLessThanOrEqual(max(stepFrame.maxY, barFrame.maxY), activityFrame.minY)
-            XCTAssertLessThanOrEqual(activityFrame.maxY, action.frame.minY)
+            XCTAssertFalse(progress.label.isEmpty)
+            XCTAssertFalse(progress.label.hasSuffix("…"), "VoiceOver hears the plain step, not the playful word")
+            XCTAssertLessThanOrEqual(title.frame.maxY, progress.frame.minY)
+            XCTAssertLessThanOrEqual(progress.frame.maxY, action.frame.minY)
+            XCTAssertLessThan(progress.frame.height, title.frame.height * 2.5, "The status is a single line")
+            XCTAssertFalse(app.staticTexts["Step \(number) of 5"].exists, "No step counter on the card")
             XCTAssertFalse(action.isEnabled)
         }
         XCTAssertTrue(app.staticTexts["All saved — you’re all set"].waitForExistence(timeout: 15))
-        XCTAssertFalse(stage.exists)
-        XCTAssertFalse(activity.exists)
+        XCTAssertFalse(progress.exists)
         XCTAssertTrue(action.isEnabled)
         attach(app, "Finished")
+    }
+
+    func testKeptBothIsMentionedAfterwardsAndOneTapKeepsOneVersion() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-SyncSafetyUITest", "-SyncKeptBothUITest"]
+        app.launch()
+        let notice = app.staticTexts["vault.keptBoth"]
+        if !notice.waitForExistence(timeout: 5) {
+            // The dashboard mentions it too; open the vault from there.
+            XCTAssertTrue(app.staticTexts["Kept both versions in 1 file"].waitForExistence(timeout: 20))
+            let open = app.buttons["View vault"].firstMatch
+            XCTAssertTrue(open.waitForExistence(timeout: 10)); open.tap()
+        }
+        XCTAssertTrue(notice.waitForExistence(timeout: 10))
+        XCTAssertEqual(notice.label, "Kept both versions in 1 file")
+        // Nothing is blocked: the ordinary action is still there to tap.
+        let next = app.buttons["vault.nextAction"]
+        XCTAssertTrue(next.exists)
+        XCTAssertFalse(next.label.contains("Choose"))
+        attach(app, "Kept both notice")
+
+        app.buttons["vault.keptBoth.review"].tap()
+        XCTAssertTrue(app.staticTexts["Note"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Both wordings are in the note'")).firstMatch.exists)
+        attach(app, "Kept both review")
+        app.buttons["Use this iPhone’s only"].tap()
+        // The list is empty, so the sheet closes and the notice is gone.
+        let gone = NSPredicate(format: "exists == false")
+        wait(for: [expectation(for: gone, evaluatedWith: notice)], timeout: 15)
+        XCTAssertTrue(next.waitForExistence(timeout: 10))
+        attach(app, "After choosing")
     }
 
     func testLaunch() {

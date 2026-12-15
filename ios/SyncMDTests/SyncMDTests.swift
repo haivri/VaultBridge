@@ -9854,3 +9854,68 @@ extension SyncMDTests {
         XCTAssertFalse(offline.shouldSyncWhileOpen(repoID: id, using: state, now: start.addingTimeInterval(60)))
     }
 }
+
+// MARK: - Playful status
+
+extension SyncMDTests {
+    func testPlayfulWordsFollowTheStepAndNeverReplaceResults() {
+        let working: [VaultBridgeSyncPhase] = [.inspecting, .committing, .fetching, .comparing, .reconciling, .pulling, .pushing, .verifying]
+        // Every working step has words; a result or a problem never does.
+        for phase in working {
+            let pool = SyncWhimsy.pool(for: phase) ?? []
+            XCTAssertGreaterThanOrEqual(pool.count, 4, "\(phase)")
+            XCTAssertNotNil(phase.stage, "\(phase) is a working step")
+        }
+        for phase in [VaultBridgeSyncPhase.idle, .complete, .attention, .failed] {
+            XCTAssertNil(SyncWhimsy.pool(for: phase))
+            XCTAssertNil(SyncWhimsy.word(for: phase, seed: 7, elapsed: 0))
+        }
+        // Tidy words: each ends in an ellipsis and appears once.
+        let all = [SyncWhimsy.checking, SyncWhimsy.saving, SyncWhimsy.server, SyncWhimsy.combining,
+                   SyncWhimsy.uploading, SyncWhimsy.confirming, SyncWhimsy.general].flatMap { $0 }
+        XCTAssertEqual(Set(all).count, all.count)
+        XCTAssertTrue(all.allSatisfy { $0.hasSuffix("…") && $0.count <= 24 && $0.first?.isUppercase == true })
+        XCTAssertTrue(SyncWhimsy.general.contains("Flibbertigibbeting…"))
+
+        for seed in [0, 1, 42, -9, Int.max] {
+            for phase in working {
+                let own = SyncWhimsy.pool(for: phase) ?? []
+                let first = SyncWhimsy.word(for: phase, seed: seed, elapsed: 0)
+                // Repeatable, so the vault and the dashboard show the same word.
+                XCTAssertEqual(first, SyncWhimsy.word(for: phase, seed: seed, elapsed: 0))
+                XCTAssertEqual(first, SyncWhimsy.word(for: phase, seed: seed, elapsed: SyncWhimsy.rotation - 0.1))
+                // A step opens with its own words...
+                XCTAssertTrue(own.contains(first ?? ""), "\(phase) opened with \(first ?? "nothing")")
+                // ...changes every few seconds, and reaches the general ones if it runs long.
+                XCTAssertNotEqual(first, SyncWhimsy.word(for: phase, seed: seed, elapsed: SyncWhimsy.rotation))
+                let long = (0..<(own.count + SyncWhimsy.general.count)).compactMap {
+                    SyncWhimsy.word(for: phase, seed: seed, elapsed: Double($0) * SyncWhimsy.rotation)
+                }
+                XCTAssertEqual(Set(long), Set(own + SyncWhimsy.general))
+            }
+            // A new step brings a new word.
+            XCTAssertNotEqual(SyncWhimsy.word(for: .inspecting, seed: seed, elapsed: 0), SyncWhimsy.word(for: .committing, seed: seed, elapsed: 0))
+        }
+        // Different runs do not all open the same way.
+        let openers = Set((0..<40).compactMap { SyncWhimsy.word(for: .pushing, seed: $0, elapsed: 0) })
+        XCTAssertGreaterThan(openers.count, 2)
+    }
+
+    @MainActor
+    func testResultsAndProblemsStayPlainAfterAPlayfulRun() async throws {
+        let fixture = try GitFixtureFactory.make(state: .clean)
+        defer { fixture.cleanup() }
+        let state = AppState(gitRepositoryFactory: { _ in fixture.repository }, loadPersistedState: false)
+        state.repos = [fixture.repoConfig]
+        let coordinator = VaultBridgeSyncCoordinator()
+        await coordinator.sync(repoID: fixture.repoConfig.id, using: state)
+        let done = coordinator.status(for: fixture.repoConfig.id)
+        XCTAssertFalse(done.isRunning)
+        XCTAssertNil(done.stageStarted)
+        XCTAssertNil(SyncWhimsy.word(for: done.phase, seed: done.runSeed, elapsed: 0))
+        XCTAssertFalse(done.message.hasSuffix("…"))
+        let words = Set([SyncWhimsy.checking, SyncWhimsy.saving, SyncWhimsy.server, SyncWhimsy.combining,
+                         SyncWhimsy.uploading, SyncWhimsy.confirming, SyncWhimsy.general].flatMap { $0 })
+        XCTAssertFalse(words.contains(done.message))
+    }
+}

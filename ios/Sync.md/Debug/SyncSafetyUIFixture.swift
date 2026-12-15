@@ -41,8 +41,14 @@ enum SyncSafetyUIFixture {
         try Data((taskTest ? "# Tasks\n- [x] Stretch for 10 minutes\n- [ ] Walk\n" : "# Plan\nMeet at 5pm\nBring notes\n").utf8).write(to: settings)
         try await service.stageAll()
         _ = try await service.commitLocal(message: "Phone changes", authorName: "Example", authorEmail: "example@example.invalid")
-        do { _ = try await service.mergeBranchAsking(name: "server", authorName: "Example", authorEmail: "example@example.invalid") }
-        catch LocalGitError.mergeConflictsDetected { }
+        // A sync keeps both wordings and says so afterwards; the review
+        // card scenarios use a branch merged by hand, which still asks.
+        if ProcessInfo.processInfo.arguments.contains("-SyncKeptBothUITest") {
+            _ = try await service.mergeBranch(name: "server", authorName: "Example", authorEmail: "example@example.invalid")
+        } else {
+            do { _ = try await service.mergeBranchAsking(name: "server", authorName: "Example", authorEmail: "example@example.invalid") }
+            catch LocalGitError.mergeConflictsDetected { }
+        }
         var safetyReview: SyncSafetyReview?
         if startupTest {
             try await service.resolveConflict(path: conflictPath, strategy: .theirs)
@@ -65,6 +71,7 @@ enum SyncSafetyUIFixture {
         state.validateClonedRepos()
         _ = try await state.inspectRepositoryForVaultBridge(repoID: repo.id)
         await state.loadConflictSession(repoID: repo.id)
+        await state.refreshKeptBoth(repoID: repo.id)
     }
 }
 #endif

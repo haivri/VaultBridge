@@ -184,10 +184,18 @@ struct VaultBridgeDashboardView: View {
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(attentionCount(repo.id) > 0 ? "Files need your choice" : (state.changeCounts[repo.id] ?? 0) > 0 && !syncStatus.isRunning ? "New edits are waiting to sync" : syncStatus.message)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(statusColor(syncStatus.phase))
-                        .lineLimit(2)
+                    Group {
+                        if attentionCount(repo.id) > 0 {
+                            Text("Files need your choice")
+                        } else if syncStatus.isRunning {
+                            SyncWhimsyText(status: syncStatus)
+                        } else {
+                            Text((state.changeCounts[repo.id] ?? 0) > 0 ? "New edits are waiting to sync" : syncStatus.message)
+                        }
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(statusColor(syncStatus.phase))
+                    .lineLimit(2)
                     Text(repo.gitState.saveStatusTimes)
                         .font(.caption)
                         .foregroundStyle(.secondary)
