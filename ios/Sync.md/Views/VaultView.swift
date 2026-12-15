@@ -435,6 +435,9 @@ struct VaultView: View {
     }
     private var statusExplanation: String {
         if conflictedFileCount > 0 { return "Both originals are protected. Choose the result you want to keep." }
+        if state.safetyReviewByRepo[repoID] != nil {
+            return "Saving is paused. Check each file against its last saved version before syncing."
+        }
         if verifiedComplete { return "This iPhone and the server match. Checked \(relativeAge(coordinatorStatus.date) ?? "just now")." }
         if changeCount > 0 { return "Your files are on this iPhone. New edits are waiting to be saved and uploaded." }
         if coordinatorStatus.message != "Ready" { return coordinatorStatus.message }
@@ -461,6 +464,9 @@ struct VaultView: View {
         if conflictedFileCount > 0 { return "\(conflictedFileCount) file\(conflictedFileCount == 1 ? "" : "s") need\(conflictedFileCount == 1 ? "s" : "") your choice" }
         if coordinatorStatus.isRunning || isThisRepoSyncing { return "Syncing your work" }
         if isBusy { return "Waiting to sync this vault" }
+        if let review = state.safetyReviewByRepo[repoID] {
+            return review.paths.count == 1 ? "Check one file before saving" : "Check \(review.paths.count) files before saving"
+        }
         if verifiedComplete { return "All saved — you’re all set" }
         if changeCount > 0 { return "New edits are waiting to sync" }
         if shelteredEdits != nil { return "Some protected edits need to be put back" }

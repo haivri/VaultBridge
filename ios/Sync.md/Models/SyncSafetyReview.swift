@@ -5,6 +5,8 @@ nonisolated struct SyncSafetyReview: Codable, Equatable, Sendable {
         let path: String
         let reason: String
         let removed: [String]
+        var missingOnPhone: Bool? = nil
+        var savedByteCount: Int? = nil
     }
     let paths: [String]
     let fingerprint: String
@@ -12,6 +14,30 @@ nonisolated struct SyncSafetyReview: Codable, Equatable, Sendable {
 }
 
 nonisolated enum ProtectedNoteText {
+    /// Accept extra lines, but require every original nonblank line in order,
+    /// including duplicates. Only a proven attachment move can change an embed.
+    static func preservesMovedNote(_ original: String, in current: String, attachments: [String: String]) -> Bool {
+        let before = lines(original).filter { !$0.isEmpty }
+        guard before.count >= 4, !attachments.isEmpty else { return false }
+        var remaining = lines(current)[...]
+        var updatedEmbed = false
+        for line in before {
+            let targets = attachments.compactMap { old, new -> String? in
+                let basename = (old as NSString).lastPathComponent
+                guard line == "![[\(old)]]" || line == "![[\(basename)]]" else { return nil }
+                return new
+            }
+            var replacements = Set<String>()
+            if targets.count == 1, let path = targets.first {
+                replacements = ["![[\(path)]]", "![[\((path as NSString).lastPathComponent)]]"]
+            }
+            guard let match = remaining.firstIndex(where: { $0 == line || replacements.contains($0) }) else { return false }
+            if remaining[match] != line { updatedEmbed = true }
+            remaining = remaining[remaining.index(after: match)...]
+        }
+        return updatedEmbed
+    }
+
     static func decode(_ data: Data) throws -> String {
         guard data.count <= 4 * 1024 * 1024, let text = String(data: data, encoding: .utf8), !text.contains("\0") else {
             throw LocalGitError.repositoryCorrupted("This protected note cannot be previewed safely. Review its whole-file version.")

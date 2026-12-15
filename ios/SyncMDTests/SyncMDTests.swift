@@ -5421,6 +5421,68 @@ final class SyncMDTests: XCTestCase {
         XCTAssertEqual(coordinator.status(for: repo.id).phase, .complete, coordinator.status(for: repo.id).message + " " + (state.lastError ?? ""))
     }
 
+    func testProtectedNoteAndLFSMoveRequireBothDestinations() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("MovedPair-\(UUID())")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        var raw: OpaquePointer?
+        XCTAssertEqual(git_repository_init(&raw, root.path, 0), 0)
+        git_repository_free(raw)
+        let service = LocalGitService(localURL: root)
+        func write(_ name: String, _ content: String) throws {
+            try Data(content.utf8).write(to: root.appendingPathComponent(name))
+        }
+        try write(".gitattributes", "*.pdf filter=lfs diff=lfs merge=lfs -text\n")
+        let note = "First line\nSecond line\nThird line\n![[Old.pdf]]\nLast line\n"
+        let pdf = "%PDF-1.7\nsaved file\n"
+        try write("Old.md", note)
+        try write("Old.pdf", pdf)
+        try await service.stageAll()
+        _ = try await commitLocalFixtureChanges(using: service, message: "Incoming files")
+        // Seed a received manifest from the actual index (including the LFS
+        // pointer). Switching branches would check out the pointer as text.
+        let incoming = try ["Old.md", "Old.pdf"].map { name in
+            let bytes = Data(try headBlobString(repoURL: root, path: name).utf8)
+            let header = Data("blob \(bytes.count)\0".utf8)
+            let identifier = Insecure.SHA1.hash(data: header + bytes).map { String(format: "%02x", $0) }.joined()
+            return ["path": name, "expected": identifier]
+        }
+        let folder = root.appendingPathComponent(".git/vaultbridge-safety")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try JSONEncoder().encode(["incoming": incoming]).write(to: folder.appendingPathComponent("received.json"))
+        for name in ["Old.md", "Old.pdf"] { try fm.removeItem(at: root.appendingPathComponent(name)) }
+        try write("New.md", note)
+        try write("Duplicate.md", note)
+        try write("New.pdf", "%PDF-1.7\nother file\n")
+        do { try await service.stageAll(); XCTFail("Ambiguous note and same-size PDF must stop") }
+        catch LocalGitError.suspiciousChanges(let review) {
+            XCTAssertEqual(review.paths, ["Old.md", "Old.pdf"])
+            XCTAssertEqual(review.details?.first { $0.path == "Old.pdf" }?.savedByteCount, pdf.utf8.count)
+        }
+        try fm.removeItem(at: root.appendingPathComponent("Duplicate.md"))
+        try write("New.pdf", pdf)
+        try await service.stage(path: "Old.md")
+        do { _ = try await commitLocalFixtureChanges(using: service, message: "Partial"); XCTFail("Destination not staged") }
+        catch LocalGitError.suspiciousChanges(let review) { XCTAssertTrue(review.paths.contains("Old.md")) }
+        try await service.unstage(path: "Old.md")
+        let edited = note.replacingOccurrences(of: "Old.pdf", with: "New.pdf") + "New writing\n"
+        try write("New.md", edited.replacingOccurrences(of: "Third line\n", with: ""))
+        do { try await service.stageAll(); XCTFail("Missing text must stop") }
+        catch LocalGitError.suspiciousChanges(let review) { XCTAssertEqual(review.paths, ["Old.md"]) }
+        try write("New.md", edited)
+        let changes = try await service.repoInfo().statusEntries
+        try await service.stageChanges(changes, lfsAutoTrack: true)
+        try write("New.pdf", "%PDF-1.7\nother file\n")
+        do { _ = try await commitLocalFixtureChanges(using: service, message: "Changed"); XCTFail("Bytes changed after staging") }
+        catch LocalGitError.suspiciousChanges(let review) { XCTAssertTrue(review.paths.contains("Old.pdf")) }
+        try write("New.pdf", pdf)
+        _ = try await commitLocalFixtureChanges(using: service, message: "Move note and PDF")
+        XCTAssertEqual(try headBlobString(repoURL: root, path: "New.md"), edited)
+        let pointer = try XCTUnwrap(GitLFSPointer(data: Data(try headBlobString(repoURL: root, path: "New.pdf").utf8)))
+        XCTAssertEqual(pointer.oid, GitLFSPointer.sha256Hex(for: Data(pdf.utf8)))
+    }
+
     func testLargeDeletionBatchRequiresExactApproval() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("DeletionSafety-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -8743,7 +8805,12 @@ extension SyncMDTests {
         try await reopened.stageAll()
         try FileManager.default.removeItem(at: root.appendingPathComponent("Other.md"))
         do { try await reopened.stageAll(); XCTFail("Unrelated received file retains protection") }
-        catch LocalGitError.suspiciousChanges(let value) { XCTAssertTrue(value.paths.contains("Other.md")) }
+        catch LocalGitError.suspiciousChanges(let value) {
+            let detail = try XCTUnwrap(value.details?.first { $0.path == "Other.md" })
+            XCTAssertEqual(detail.missingOnPhone, true)
+            XCTAssertEqual(detail.savedByteCount, "independent note\n".utf8.count)
+            XCTAssertEqual(detail.removed, ["independent note"])
+        }
     }
 
     func testSelectiveNoteRecoveryKeepsNewerCheckboxAndRejectsStalePreview() async throws {

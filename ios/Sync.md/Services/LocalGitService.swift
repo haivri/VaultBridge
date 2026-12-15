@@ -5785,6 +5785,96 @@ extension LocalGitService {
         }
         return file
     }
+    // Status reports a move as two paths. Only pair a protected source with a
+    // genuinely new, unique destination. Check again after staging so a partial
+    // commit can never remove the original without saving the replacement.
+    private static func verifiedMoves(repo: OpaquePointer?, index: OpaquePointer?, entries: [GitStatusEntry],
+                                      incoming: [ReceivedFile]) throws -> Set<String> {
+        let deleted = entries.filter { !$0.isConflicted && ($0.workTreeStatus == .deleted || $0.indexStatus == .deleted) }
+        guard !deleted.isEmpty else { return [] }
+        let sources = incoming.filter { file in deleted.contains { $0.path == file.path } }
+        let additions = entries.filter { !$0.isConflicted && $0.oldPath == nil &&
+            (($0.workTreeStatus == .untracked && $0.indexStatus == nil) || $0.indexStatus == .added) }
+        guard !sources.isEmpty, !additions.isEmpty, additions.count <= 100 else { return [] }
+        var head = git_oid()
+        try git2Check(git_reference_name_to_id(&head, repo, "HEAD"), context: "Check moved files")
+        func stagedID(_ path: String) -> String? {
+            guard var oid = path.withCString({ git_index_get_bypath(index, $0, 0)?.pointee.id }) else { return nil }
+            return oidToHex(&oid)
+        }
+        var matches: [String: [String]] = [:]
+        for source in sources {
+            let old = try guardedFile(source.path, repo: repo)
+            guard !FileManager.default.fileExists(atPath: old.path),
+                  try blobID(repo: repo, commitOID: &head, path: source.path) == source.expected else { continue }
+            let original = stagedID(source.path)
+            guard original == nil || original == source.expected else { continue }
+            var id = git_oid()
+            var blob: OpaquePointer?
+            defer { if let blob { git_blob_free(blob) } }
+            guard git_oid_fromstr(&id, source.expected) == 0, git_blob_lookup(&blob, repo, &id) == 0,
+                  let raw = git_blob_rawcontent(blob) else { continue }
+            let size = Int(git_blob_rawsize(blob))
+            let pointer = size <= 2048 ? GitLFSPointer(data: Data(bytes: raw, count: size)) : nil
+            for entry in additions {
+                let path = entry.stagingPath
+                let staged = stagedID(path)
+                guard source.path != path, original != nil || staged != nil,
+                      try blobID(repo: repo, commitOID: &head, path: path) == nil,
+                      let file = try? guardedFile(path, repo: repo),
+                      file.pathExtension.lowercased() == old.pathExtension.lowercased(),
+                      let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      info.isRegularFile == true, let bytes = info.fileSize, bytes > 0 else { continue }
+                if let pointer {
+                    guard bytes == pointer.size, staged == nil || staged == source.expected,
+                          let hash = try? GitLFSPointer.sha256HexAndSize(forFileAt: file),
+                          hash.size == pointer.size, hash.oid == pointer.oid else { continue }
+                } else {
+                    var hash = git_oid()
+                    guard bytes == size, git_odb_hashfile(&hash, file.path, GIT_OBJECT_BLOB) == 0,
+                          oidToHex(&hash) == source.expected, staged == nil || staged == source.expected else { continue }
+                }
+                matches[source.path, default: []].append(path)
+            }
+        }
+        func uniqueMatches() -> [String: String] {
+            let counts = Dictionary(grouping: matches.values.flatMap { $0 }, by: { $0 })
+            return matches.compactMapValues { paths in
+                paths.count == 1 && counts[paths[0]]?.count == 1 ? paths[0] : nil
+            }
+        }
+        let attachments = uniqueMatches().filter { !$0.key.lowercased().hasSuffix(".md") }
+        // Obsidian can rename the attachment folder, rewrite its embed and
+        // append journal text in the same operation as renaming a note.
+        if !attachments.isEmpty {
+            for source in sources where source.path.lowercased().hasSuffix(".md") && matches[source.path] == nil {
+                let old = try guardedFile(source.path, repo: repo)
+                let original = stagedID(source.path)
+                guard !FileManager.default.fileExists(atPath: old.path),
+                      original == nil || original == source.expected,
+                      try blobID(repo: repo, commitOID: &head, path: source.path) == source.expected,
+                      let text = try? ProtectedNoteText.decode(blobBytes(repo: repo, identifier: source.expected)) else { continue }
+                let available = attachments.filter { original != nil || stagedID($0.value) != nil }
+                for entry in additions where entry.path.lowercased().hasSuffix(".md") {
+                    let path = entry.stagingPath
+                    let staged = stagedID(path)
+                    guard original != nil || staged != nil,
+                          try blobID(repo: repo, commitOID: &head, path: path) == nil,
+                          let file = try? guardedFile(path, repo: repo),
+                          file.deletingLastPathComponent() == old.deletingLastPathComponent(),
+                          let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                          info.isRegularFile == true, let size = info.fileSize, size <= 4 * 1024 * 1024,
+                          let data = try? Data(contentsOf: file),
+                          let current = try? ProtectedNoteText.decode(data),
+                          ProtectedNoteText.preservesMovedNote(text, in: current, attachments: available) else { continue }
+                    if let staged, try blobBytes(repo: repo, identifier: staged) != data { continue }
+                    matches[source.path, default: []].append(path)
+                }
+            }
+        }
+        return Set(uniqueMatches().keys)
+    }
+
     private static func assessLosses(repo: OpaquePointer?) throws -> SyncSafetyReview? {
         let entries = try statusEntries(repo: repo)
         let deleted = entries.filter { !$0.isConflicted && $0.oldPath == nil && ($0.workTreeStatus == .deleted || $0.indexStatus == .deleted) }
@@ -5796,14 +5886,16 @@ extension LocalGitService {
         var manifest = try readSafety(repo: repo)
         try settleSafetyApproval(repo: repo, manifest: &manifest)
         try retireSavedProtection(repo: repo, manifest: &manifest)
+        let moved = paths.isEmpty ? try verifiedMoves(repo: repo, index: index, entries: entries, incoming: manifest.incoming) : []
         var details: [SyncSafetyReview.Detail] = []
-        for received in manifest.incoming {
+        for received in manifest.incoming where !moved.contains(received.path) {
             let file = try guardedFile(received.path, repo: repo)
             let exists = FileManager.default.fileExists(atPath: file.path)
             let staged = received.path.withCString { git_index_get_bypath(index, $0, 0)?.pointee }
             let stagedOID = staged?.id
             let stagedID = stagedOID.map { value -> String in var copy = value; return oidToHex(&copy) }
-            var reason = !exists || stagedID == nil ? "This file was deleted" : ""
+            var reason = !exists ? "Missing at this location on the iPhone." :
+                stagedID == nil ? "This file is still on the iPhone, but Git has marked it for removal." : ""
             var removed: [String] = []
             if exists, stagedID == received.expected, try workingBlobID(received.path, repo: repo) == received.expected { continue }
             if received.path.lowercased().hasSuffix(".md") {
@@ -5830,7 +5922,26 @@ extension LocalGitService {
             }
             if !reason.isEmpty {
                 paths.insert(received.path)
-                details.append(.init(path: received.path, reason: reason, removed: removed))
+                var savedByteCount: Int?
+                if !exists {
+                    var oid = git_oid()
+                    var blob: OpaquePointer?
+                    defer { if let blob { git_blob_free(blob) } }
+                    if git_oid_fromstr(&oid, received.expected) == 0, git_blob_lookup(&blob, repo, &oid) == 0 {
+                        let size = Int(git_blob_rawsize(blob))
+                        savedByteCount = size
+                        if let raw = git_blob_rawcontent(blob) {
+                            if size <= 2048, let pointer = GitLFSPointer(data: Data(bytes: raw, count: size)) {
+                                savedByteCount = Int(exactly: pointer.size)
+                            } else if received.path.lowercased().hasSuffix(".md"), size <= 4 * 1024 * 1024,
+                                      let text = try? ProtectedNoteText.decode(Data(bytes: raw, count: size)) {
+                                removed = ProtectedNoteText.lines(text).filter { !$0.isEmpty }
+                            }
+                        }
+                    }
+                }
+                details.append(.init(path: received.path, reason: reason, removed: removed,
+                                     missingOnPhone: !exists, savedByteCount: savedByteCount))
             }
         }
         guard !paths.isEmpty else { return nil }

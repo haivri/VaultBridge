@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.2
+
+- Recognize unique moves of received files, including attachments whose full contents match their Git LFS hashes. Check the destination again before committing.
+- Recognize a renamed note when it keeps the original lines in order, updates an embed to a verified moved attachment and may include new writing.
+- Show the full path and last saved size for missing files, preview saved Markdown text and explain how keeping or restoring the files affects sync.
+- Keep ambiguous moves, missing text and large deletion batches under review.
+
 ## 1.4.0
 
 - Save ordinary edits to notes received from another device without a review. Rewording and ticking a line no longer raises "Human review needed".
