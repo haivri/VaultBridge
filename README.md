@@ -163,3 +163,35 @@ Sections above that describe 1.2.0 and 1.3.0 review prompts are superseded by
 review, protection ends once the iPhone saves its own version, and safe
 combinations finish without the review screen. The debug log records why a
 sync paused (reason and file count only).
+
+## Self-driving sync (1.5.0)
+
+**Less work.** A sync with nothing to do walks the vault once and contacts the
+server once. One edited note takes four walks, two fetches and one upload. The
+safety check no longer re-reads every received file or writes copies into the
+repository, the list of attachments is cached, and the attachment server is
+asked only about attachments it has not confirmed (a full check runs weekly,
+after an app update, and from Git Tools). **Sync details** shows how long the
+last sync took; the debug log has per-step timings and counts, never names.
+
+**Fewer stops.** Each run decides in one place whether a problem is retried
+quietly, repaired inside the run, or needs a person. Notes still being written
+are saved again. An upload refused because the server moved is combined again.
+A lost connection waits and resumes when the connection returns. A leftover
+Git lock older than two minutes is cleared. None of these notify. A true clash
+keeps both versions (rule C in [SYNC_RULES.md](SYNC_RULES.md)); the vault then
+shows **Kept both versions in N files** with **Review** and **Dismiss**. Sync
+still stops for sign-in, host trust, a safety check, a file renamed two
+different ways, and recovery approval.
+
+**In the background.** With automatic sync on for a vault, the app syncs
+settled edits while it is open (unchanged for 15 seconds) and checks the server
+every ten minutes. While it is closed, iOS background refresh runs a sync when
+iOS chooses to, typically a few times a day. iOS stops background refresh for
+an app that was force-quit, in Low Power Mode, and when Background App Refresh
+is off in Settings.
+
+**Status.** While a sync works, the card shows a spinner and one playful word
+that fits the step. VoiceOver reads the plain step, and **Sync details** shows
+"Step N of 5" with the plain description. Results, problems, notifications and
+logs are always plain.

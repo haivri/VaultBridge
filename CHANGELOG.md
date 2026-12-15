@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.0
+
+- Do far less work per sync. A sync with nothing to do walks the vault once and contacts the server once (before: three walks, two contacts). One edited note takes four walks, two fetches and one upload (before: about nine walks and three fetches).
+- Stop re-reading every received file, and stop writing a copy of each into the repository, on every save and upload. Ask the server only about attachments it has not confirmed, with a full check weekly, after an app update and from Git Tools.
+- Handle more inside the run without asking or notifying: notes still being written are saved again, an upload refused because the server moved is combined again, a lost connection waits and resumes when it returns, and a leftover Git lock is cleared.
+- Keep both versions when the two devices truly clash, instead of pausing: both wordings of a reworded line (the other device's first), the edited note when the other device deleted it, and both files when an attachment changed on both. The vault shows "Kept both versions in N files" with Review and Dismiss. A file renamed two different ways, and a branch merged by hand, still ask.
+- Combine when the other device changed an attachment that is already downloaded here; this used to stop the sync.
+- Sync by itself: while the app is open, settled edits are saved and uploaded and the server is checked every ten minutes; while it is closed, iOS background refresh syncs when iOS allows it. Both follow the vault's automatic sync setting and pause in Low Power Mode.
+- Show one playful word while syncing in place of the step counter and bar. Results and problems stay plain, VoiceOver reads the plain step, and Sync details shows the step and how long the last sync took.
+- Git Sync Desktop 1.9.0 follows the same rule for clashes.
+
 ## 1.4.3
 
 - Keep the step count and progress bar together, with the current activity on its own line. Longer messages wrap as text size increases.

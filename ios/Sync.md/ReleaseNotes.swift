@@ -5,6 +5,10 @@ enum AppReleaseNotes {
     static var all: [NoteletVersionNotes] {
         [
             .init(
+                version: "1.5.0",
+                items: version150Items
+            ),
+            .init(
                 version: "1.0.1",
                 items: version101Items
             ),
@@ -53,7 +57,9 @@ enum AppReleaseNotes {
     /// current app version the user hasn't already seen.
     static func presentedVersionForHomePage(hasExistingAppData: Bool) -> NoteletPresentedVersion? {
         #if DEBUG
-        if MarketingCapture.isActive {
+        // Screenshots and the practice vault used by UI tests start on the
+        // home page; a sheet there would cover what they look at.
+        if MarketingCapture.isActive || ProcessInfo.processInfo.arguments.contains("-SyncSafetyUITest") {
             return nil
         }
         #endif
@@ -72,7 +78,7 @@ enum AppReleaseNotes {
         NoteletStorage.markCurrentVersionAsSeen()
     }
 
-    private static let availableVersions: Set<String> = ["1.0.1", "2.5.1", "2.4.7", "2.4.5", "2.4.1"]
+    private static let availableVersions: Set<String> = ["1.5.0", "1.0.1", "2.5.1", "2.4.7", "2.4.5", "2.4.1"]
 
     private static var currentVersion: String? {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -80,6 +86,36 @@ enum AppReleaseNotes {
 
     private static func hasNotes(for version: String) -> Bool {
         availableVersions.contains(version)
+    }
+
+    private static var version150Items: [NoteletVersionNoteItem] {
+        [
+            .list(
+                title: "Sync that runs itself",
+                rows: [
+                    .init(
+                        symbolSystemName: "hare.fill",
+                        title: "Much less work per sync",
+                        description: "A sync with nothing to do checks the vault once and the server once. Attachments are no longer re-read on every save."
+                    ),
+                    .init(
+                        symbolSystemName: "square.on.square",
+                        title: "Clashes keep both versions",
+                        description: "When both devices change the same thing, VaultBridge keeps both and carries on. The vault tells you afterwards, with Review and Dismiss."
+                    ),
+                    .init(
+                        symbolSystemName: "arrow.triangle.2.circlepath",
+                        title: "Syncs without being asked",
+                        description: "Edits sync while the app is open, and iOS background refresh syncs while it is closed, when iOS allows it."
+                    ),
+                    .init(
+                        symbolSystemName: "sparkles",
+                        title: "A lighter status line",
+                        description: "One playful word shows while a sync works. Results and problems are still in plain language."
+                    )
+                ]
+            )
+        ]
     }
 
     private static var version101Items: [NoteletVersionNoteItem] {
