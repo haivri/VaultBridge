@@ -170,6 +170,12 @@ final class AppState {
     var pullOutcomeByRepo: [UUID: PullOutcomeState] = [:]
     var pushErrorByRepo: [UUID: PushErrorState] = [:]
     var syncNeedsUserActionByRepo: [UUID: Bool] = [:]
+    /// Files where VaultBridge kept both devices' versions instead of
+    /// asking, until the person has looked at them.
+    var keptBothByRepo: [UUID: [KeptBothRecord]] = [:]
+    /// The error behind the last pull or upload that did not finish, kept so
+    /// the sync run can decide what to do about it. Never shown or logged.
+    @ObservationIgnored var syncErrorByRepo: [UUID: any Error] = [:]
     var diffByRepo: [UUID: UnifiedDiffResult] = [:]
     var branchesByRepo: [UUID: BranchInventory] = [:]
     var safetyReviewByRepo: [UUID: SyncSafetyReview] = [:]
@@ -1896,7 +1902,8 @@ final class AppState {
         defer { isSyncing = false; syncingRepoID = nil }
 
         do {
-            let result = try await gitService.mergeBranch(
+            // A branch merged by hand still stops for a choice on a true clash.
+            let result = try await gitService.mergeBranchAsking(
                 name: branchName,
                 authorName: repo.authorName,
                 authorEmail: repo.authorEmail
@@ -3205,6 +3212,7 @@ final class AppState {
         }
         pullOutcomeByRepo.removeValue(forKey: repoID)
         syncNeedsUserActionByRepo[repoID] = false
+        syncErrorByRepo.removeValue(forKey: repoID)
         let credentials = authPayload(for: repo)
         let authorName = repo.authorName.trimmingCharacters(in: .whitespacesAndNewlines)
         let authorEmail = repo.authorEmail.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3323,6 +3331,7 @@ final class AppState {
             return false
         } catch {
             syncNeedsUserActionByRepo[repoID] = (error as? LocalGitError)?.requiresUserAction == true
+            syncErrorByRepo[repoID] = error
             if case LocalGitError.sshHostKeyTrustRequired = error { _ = handleSSHHostKeyTrustIfNeeded(error, repoID: repoID, operation: .pull) }
             setPullOutcome(repoID: repoID, kind: .failed, message: error.localizedDescription)
             if presentsErrors {
@@ -3445,6 +3454,7 @@ final class AppState {
         syncProgress = String(localized: "Uploading saved changes…")
         pushErrorByRepo.removeValue(forKey: repoID)
         syncNeedsUserActionByRepo[repoID] = false
+        syncErrorByRepo.removeValue(forKey: repoID)
         defer { isSyncing = false; syncingRepoID = nil }
 
         do {
@@ -3525,6 +3535,7 @@ final class AppState {
             return false
         } catch {
             syncNeedsUserActionByRepo[repoID] = (error as? LocalGitError)?.requiresUserAction == true
+            syncErrorByRepo[repoID] = error
             let isLFSRepairEligible: Bool
             if case LocalGitError.lfsLargeBlobsNotTracked = error {
                 isLFSRepairEligible = true

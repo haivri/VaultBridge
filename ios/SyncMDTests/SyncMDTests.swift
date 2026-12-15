@@ -888,7 +888,12 @@ final class SyncMDTests: XCTestCase {
 
     func testVaultBridgeNativeDisablesPremiumRelayAndPushCapabilities() throws {
         let info = Bundle.main.infoDictionary ?? [:]
-        XCTAssertNil(info["UIBackgroundModes"])
+        // Background refresh is allowed; push notifications stay off.
+        let modes = info["UIBackgroundModes"] as? [String] ?? []
+        XCTAssertEqual(modes, ["fetch"])
+        XCTAssertFalse(modes.contains("remote-notification"))
+        let permitted = info["BGTaskSchedulerPermittedIdentifiers"] as? [String] ?? []
+        XCTAssertTrue(permitted.contains(VaultBridgeBackgroundRefresh.identifier))
         XCTAssertNil(info["PREMIUM_RELAY_BASE_URL"])
         XCTAssertNil(PremiumAPIConfiguration(bundle: .main).baseURL)
 
@@ -5243,7 +5248,7 @@ final class SyncMDTests: XCTestCase {
         }
 
         do {
-            _ = try await service.mergeBranch(name: "feature", authorName: "Tester", authorEmail: "tests@example.com")
+            _ = try await service.mergeBranchAsking(name: "feature", authorName: "Tester", authorEmail: "tests@example.com")
             XCTFail("Expected conflict during merge")
         } catch {
             guard let gitError = error as? LocalGitError else {
@@ -5314,7 +5319,7 @@ final class SyncMDTests: XCTestCase {
         } catch { }
 
         do {
-            _ = try await service.mergeBranch(name: "feature", authorName: "Tester", authorEmail: "tests@example.com")
+            _ = try await service.mergeBranchAsking(name: "feature", authorName: "Tester", authorEmail: "tests@example.com")
             XCTFail("Expected merge conflict")
         } catch { }
 
@@ -5380,7 +5385,7 @@ final class SyncMDTests: XCTestCase {
         } catch { }
 
         do {
-            _ = try await service.mergeBranch(name: "feature", authorName: "Tester", authorEmail: "tests@example.com")
+            _ = try await service.mergeBranchAsking(name: "feature", authorName: "Tester", authorEmail: "tests@example.com")
             XCTFail("Expected merge conflict")
         } catch { }
 
@@ -5555,7 +5560,7 @@ final class SyncMDTests: XCTestCase {
         try await service.stageAll()
         _ = try await commitLocalFixtureChanges(using: service, message: "Phone settings")
         do {
-            _ = try await service.mergeBranch(name: "server", authorName: "Test", authorEmail: "test@example.invalid")
+            _ = try await service.mergeBranchAsking(name: "server", authorName: "Test", authorEmail: "test@example.invalid")
             XCTFail("Expected settings conflict")
         } catch LocalGitError.mergeConflictsDetected { }
         // This is the incident: unrelated incoming content must already be on disk.
@@ -5630,7 +5635,7 @@ final class SyncMDTests: XCTestCase {
         } catch { }
 
         do {
-            _ = try await service.mergeBranch(name: "feature", authorName: "Tester", authorEmail: "tests@example.com")
+            _ = try await service.mergeBranchAsking(name: "feature", authorName: "Tester", authorEmail: "tests@example.com")
             XCTFail("Expected merge conflict")
         } catch { }
 
@@ -5684,7 +5689,7 @@ final class SyncMDTests: XCTestCase {
         try await commitLocalFixtureChanges(using: service, message: "Main edit")
 
         do {
-            _ = try await service.mergeBranch(name: "feature", authorName: "Tester", authorEmail: "tests@example.com")
+            _ = try await service.mergeBranchAsking(name: "feature", authorName: "Tester", authorEmail: "tests@example.com")
             XCTFail("Expected merge conflict")
         } catch LocalGitError.mergeConflictsDetected {
             let conflictSession = try await service.conflictSession()
@@ -7998,6 +8003,10 @@ private final class FakeGitRepository: GitRepositoryProtocol, @unchecked Sendabl
     var setRemoteURLCalls: [(name: String, url: String)] = []
     var setRemoteURLGate: AsyncGate?
     var pullPlanError: Error?
+    /// Consumed in order before `pullPlanError` / `pullPlanResult` apply.
+    var pullPlanQueue: [Result<PullPlan, Error>] = []
+    /// One entry per pushCurrentBranch call, consumed in order; nil means succeed.
+    var pushErrorQueue: [Error?] = []
     var pullPlanCallCount = 0
     var executePullOnlyCallCount = 0
     var executePullOnlyResult: Result<PullExecutionResult, Error>?
@@ -8069,6 +8078,7 @@ private final class FakeGitRepository: GitRepositoryProtocol, @unchecked Sendabl
     func pullPlan(pat: String) async throws -> PullPlan {
         pullPlanCallCount += 1
         operationLog.append("pullPlan")
+        if !pullPlanQueue.isEmpty { return try pullPlanQueue.removeFirst().get() }
         if let pullPlanError { throw pullPlanError }
         return pullPlanResult
     }
@@ -8166,6 +8176,7 @@ private final class FakeGitRepository: GitRepositoryProtocol, @unchecked Sendabl
         didPushCurrentBranch = true
         pushCurrentBranchCallCount += 1
         operationLog.append("pushCurrentBranch")
+        if !pushErrorQueue.isEmpty, let queued = pushErrorQueue.removeFirst() { throw queued }
         if let pushCurrentBranchResult {
             switch pushCurrentBranchResult {
             case .success:
@@ -8749,17 +8760,15 @@ extension SyncMDTests {
         try await service.switchBranch(name: branch)
         try write(".obsidian/app.json", "{\"fontSize\":16,\"theme\":\"light\"}\n"); try write("Plan.md", "# Plan\nMeet at 5pm\n")
         try await service.stageAll(); _ = try await commitLocalFixtureChanges(using: service, message: "Phone")
-        // Settings combine by key; only the reworded line is a real conflict,
-        // and the note on disk keeps the phone's text with no conflict markers.
-        do { _ = try await service.mergeBranch(name: "computer", authorName: "Test", authorEmail: "test@example.invalid"); XCTFail("Wording clash needs a choice") }
-        catch LocalGitError.mergeConflictsDetected { }
+        // Settings combine by key. The reworded line keeps both wordings, the
+        // other device's first, with no question and no conflict markers.
+        let combined = try await service.mergeBranch(name: "computer", authorName: "Test", authorEmail: "test@example.invalid")
+        XCTAssertEqual(combined.keptBoth, 1)
         let session = try await service.conflictSession()
-        XCTAssertEqual(session.unmergedPaths, ["Plan.md"])
-        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("Plan.md"), encoding: .utf8), "# Plan\nMeet at 5pm\n")
+        XCTAssertFalse(session.isActive)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("Plan.md"), encoding: .utf8), "# Plan\nMeet at 4pm\nMeet at 5pm\n")
         let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent(".obsidian/app.json"))) as? NSDictionary)
         XCTAssertEqual(settings, ["fontSize": 18, "theme": "light"] as NSDictionary)
-        try await service.resolveConflict(path: "Plan.md", strategy: .theirs)
-        _ = try await service.completeMerge(message: "Combine", authorName: "Test", authorEmail: "test@example.invalid")
         try write("Daily.md", "# Routines\n- [x] 🫁 No CPAP previous night?\n- [x] Compliant?\n")
         try await service.stageAll(); _ = try await commitLocalFixtureChanges(using: service, message: "Phone edit")
         try write("Daily.md", "# Routines\n- [x] 🫁 No CPAP previous night?\n")
@@ -9217,5 +9226,631 @@ extension SyncMDTests {
         XCTAssertTrue(pending.pointers.isEmpty)
         pending = GitLFSServerConfirmedStore.pending(all, repositoryURL: root, server: server, now: clock.date, appBuild: "another build")
         XCTAssertTrue(pending.isFullCheck)
+    }
+}
+
+// MARK: - Self-driving sync
+
+extension SyncMDTests {
+    func testSyncFailureClassificationTable() {
+        struct Row { let error: any Error; let online: Bool; let expected: SyncFailure }
+        let rows: [Row] = [
+            // Notes still being written: save again, never ask.
+            Row(error: LocalGitError.pullBlockedByLocalChanges, online: true, expected: .saveAgain),
+            Row(error: LocalGitError.mergeBlockedByLocalChanges, online: true, expected: .saveAgain),
+            Row(error: LocalGitError.checkoutBlockedByLocalChanges, online: true, expected: .saveAgain),
+            // The server moved under an upload: combine again.
+            Row(error: LocalGitError.pushFailed("Push to origin: cannot push non-fastforwardable reference"), online: true, expected: .combineAgain),
+            Row(error: LocalGitError.pushFailed("Push to origin: cannot push because a reference that you are trying to update on the remote contains commits that are not present locally."), online: true, expected: .combineAgain),
+            Row(error: LocalGitError.pushFailed("rejected: fetch first"), online: true, expected: .combineAgain),
+            Row(error: LocalGitError.pushFailed("non-fast-forward"), online: false, expected: .combineAgain),
+            Row(error: LocalGitError.pullDiverged, online: true, expected: .combineAgain),
+            // No connection: wait, quietly.
+            Row(error: LocalGitError.fetchFailed("Fetch: failed to resolve address for example.com: nodename nor servname provided, or not known"), online: true, expected: .waitForConnection),
+            Row(error: LocalGitError.fetchFailed("Fetch: failed to connect to example.com: Network is unreachable"), online: true, expected: .waitForConnection),
+            Row(error: LocalGitError.pushFailed("Push to origin: timed out"), online: true, expected: .waitForConnection),
+            Row(error: LocalGitError.fetchFailed("Fetch: something unfamiliar"), online: false, expected: .waitForConnection),
+            Row(error: LocalGitError.lfsFailed("The Internet connection appears to be offline."), online: true, expected: .waitForConnection),
+            Row(error: URLError(.notConnectedToInternet), online: true, expected: .waitForConnection),
+            Row(error: URLError(.timedOut), online: true, expected: .waitForConnection),
+            Row(error: URLError(.badServerResponse), online: false, expected: .waitForConnection),
+            // A lock left by an interrupted save: clear it and carry on.
+            Row(error: LocalGitError.libgit2("Write index: failed to create locked file 'index.lock': File exists"), online: true, expected: .clearStaleLock),
+            Row(error: LocalGitError.commitFailed("the index is locked; this might be due to a concurrent or crashed process"), online: true, expected: .clearStaleLock),
+            // Only a person can decide.
+            Row(error: LocalGitError.authenticationFailed("401"), online: true, expected: .needsPerson),
+            Row(error: LocalGitError.authenticationFailed("401"), online: false, expected: .needsPerson),
+            Row(error: LocalGitError.mergeConflictsDetected, online: true, expected: .needsPerson),
+            Row(error: LocalGitError.conflictSessionInProgress(.merge), online: true, expected: .needsPerson),
+            Row(error: LocalGitError.invalidAuthorIdentity("missing"), online: true, expected: .needsPerson),
+            Row(error: LocalGitError.lfsLargeBlobsNotTracked("big"), online: true, expected: .needsPerson),
+            Row(error: LocalGitError.wrongBranch(expected: "main", actual: "other"), online: true, expected: .needsPerson),
+            Row(error: LocalGitError.notCloned, online: true, expected: .needsPerson),
+            // Abandoned on purpose.
+            Row(error: CancellationError(), online: true, expected: .cancelled),
+            Row(error: URLError(.cancelled), online: true, expected: .cancelled),
+            // Not understood: say so, try later.
+            Row(error: LocalGitError.fetchFailed("Fetch: unexpected http status code: 503"), online: true, expected: .failed),
+            Row(error: LocalGitError.libgit2("object not found"), online: true, expected: .failed),
+            Row(error: URLError(.badServerResponse), online: true, expected: .failed),
+        ]
+        for row in rows {
+            XCTAssertEqual(SyncFailure.classify(row.error, isOnline: row.online), row.expected, "\(row.error) online=\(row.online)")
+        }
+
+        // A pull or upload that only reported an outcome.
+        XCTAssertEqual(SyncFailure.classify(outcome: .blockedByLocalChanges, error: nil, needsUserAction: false), .saveAgain)
+        XCTAssertEqual(SyncFailure.classify(outcome: .mergeConflicts, error: nil, needsUserAction: false), .needsPerson)
+        XCTAssertEqual(SyncFailure.classify(outcome: .diverged, error: nil, needsUserAction: false), .combineAgain)
+        XCTAssertEqual(SyncFailure.classify(outcome: .cancelled, error: nil, needsUserAction: true), .cancelled)
+        XCTAssertEqual(SyncFailure.classify(outcome: .failed, error: nil, needsUserAction: true), .needsPerson)
+        XCTAssertEqual(SyncFailure.classify(outcome: .failed, error: nil, needsUserAction: false), .failed)
+        XCTAssertEqual(SyncFailure.classify(outcome: .failed, error: nil, needsUserAction: false, isOnline: false), .waitForConnection)
+        XCTAssertEqual(SyncFailure.classify(outcome: .failed, error: LocalGitError.pushFailed("fetch first"), needsUserAction: false), .combineAgain)
+
+        // Only a real choice may notify, and only repairs are attempted in-run.
+        let all: [SyncFailure] = [.cancelled, .waitForConnection, .saveAgain, .combineAgain, .clearStaleLock, .needsPerson, .failed]
+        XCTAssertEqual(all.filter(\.mayNotify), [.needsPerson])
+        XCTAssertEqual(all.filter { $0.repairsPerRun > 0 }, [.saveAgain, .combineAgain, .clearStaleLock])
+        XCTAssertEqual(all.filter { $0.handling == .fixAndContinue }, [.saveAgain, .combineAgain, .clearStaleLock])
+    }
+
+    private func blockedPlan(_ fixture: GitFixture) -> PullPlan {
+        PullPlan(
+            action: .blockedByLocalChanges, branch: "main",
+            localCommitSHA: fixture.repoConfig.gitState.commitSHA,
+            remoteCommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            hasLocalChanges: true, aheadBy: 0, behindBy: 1
+        )
+    }
+
+    @MainActor
+    func testNotesStillBeingWrittenAreSavedAgainInsideTheSameRun() async throws {
+        let fixture = try GitFixtureFactory.make(state: .clean)
+        defer { fixture.cleanup() }
+        // The server check finds a note mid-write once; the run saves again
+        // and carries on without asking anyone.
+        let sha = fixture.repoConfig.gitState.commitSHA
+        fixture.repository.repoInfoResult = LocalRepoInfo(
+            branch: "main", commitSHA: sha, changeCount: 0, syncState: .upToDate, remoteCommitSHA: sha
+        )
+        fixture.repository.pullPlanResult = PullPlan(
+            action: .upToDate, branch: "main", localCommitSHA: sha, remoteCommitSHA: sha,
+            hasLocalChanges: false, aheadBy: 0, behindBy: 0
+        )
+        fixture.repository.pullPlanQueue = [.success(blockedPlan(fixture))]
+        let state = AppState(gitRepositoryFactory: { _ in fixture.repository }, loadPersistedState: false)
+        state.repos = [fixture.repoConfig]
+        let coordinator = VaultBridgeSyncCoordinator()
+
+        await coordinator.sync(repoID: fixture.repoConfig.id, using: state)
+
+        XCTAssertEqual(coordinator.status(for: fixture.repoConfig.id).phase, .complete, coordinator.status(for: fixture.repoConfig.id).message)
+        XCTAssertEqual(fixture.repository.pullPlanCallCount, 2)
+        XCTAssertFalse(state.showError)
+    }
+
+    @MainActor
+    func testNotesThatNeverSettleLeaveTheRunWaitingQuietly() async throws {
+        let fixture = try GitFixtureFactory.make(state: .clean)
+        defer { fixture.cleanup() }
+        fixture.repository.pullPlanResult = blockedPlan(fixture)
+        let state = AppState(gitRepositoryFactory: { _ in fixture.repository }, loadPersistedState: false)
+        state.repos = [fixture.repoConfig]
+        let coordinator = VaultBridgeSyncCoordinator()
+
+        await coordinator.sync(repoID: fixture.repoConfig.id, using: state)
+
+        let status = coordinator.status(for: fixture.repoConfig.id)
+        XCTAssertEqual(status.phase, .idle, "Still-moving notes never ask for attention")
+        XCTAssertTrue(status.retrySuggested)
+        XCTAssertEqual(status.message, "Notes are still being written. VaultBridge syncs again in a moment.")
+        XCTAssertEqual(fixture.repository.pullPlanCallCount, 3, "One try and two repairs")
+        XCTAssertFalse(state.showError)
+    }
+
+    @MainActor
+    func testUploadRefusedBecauseTheServerMovedCombinesAgainAndUploads() async throws {
+        let fixture = try GitFixtureFactory.make(state: .clean)
+        defer { fixture.cleanup() }
+        fixture.repository.repoInfoResult = LocalRepoInfo(
+            branch: "main", commitSHA: fixture.repoConfig.gitState.commitSHA, changeCount: 0, syncState: .ahead
+        )
+        fixture.repository.pullPlanResult = PullPlan(
+            action: .upToDate, branch: "main",
+            localCommitSHA: fixture.repoConfig.gitState.commitSHA, remoteCommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            hasLocalChanges: false, aheadBy: 1, behindBy: 0
+        )
+        fixture.repository.pushErrorQueue = [LocalGitError.pushFailed("Push to origin: rejected, fetch first")]
+        let state = AppState(gitRepositoryFactory: { _ in fixture.repository }, loadPersistedState: false)
+        state.repos = [fixture.repoConfig]
+        let coordinator = VaultBridgeSyncCoordinator()
+
+        await coordinator.sync(repoID: fixture.repoConfig.id, using: state)
+
+        XCTAssertEqual(coordinator.status(for: fixture.repoConfig.id).phase, .complete, coordinator.status(for: fixture.repoConfig.id).message)
+        XCTAssertEqual(fixture.repository.pushCurrentBranchCallCount, 2)
+        XCTAssertEqual(fixture.repository.pullPlanCallCount, 2, "The second try checks the server again first")
+        XCTAssertFalse(state.showError)
+    }
+
+    @MainActor
+    func testNoConnectionWaitsQuietlyEvenOnAManualSync() async throws {
+        let fixture = try GitFixtureFactory.make(state: .clean)
+        defer { fixture.cleanup() }
+        fixture.repository.pullPlanError = LocalGitError.fetchFailed("Fetch: an unfamiliar transport message")
+        let state = AppState(gitRepositoryFactory: { _ in fixture.repository }, loadPersistedState: false)
+        state.repos = [fixture.repoConfig]
+        let coordinator = VaultBridgeSyncCoordinator(isOnline: { false })
+
+        await coordinator.sync(repoID: fixture.repoConfig.id, using: state)
+
+        let status = coordinator.status(for: fixture.repoConfig.id)
+        XCTAssertEqual(status.phase, .idle)
+        XCTAssertTrue(status.retrySuggested)
+        XCTAssertEqual(status.message, "No connection. Your work is saved on this iPhone and uploads when you’re back online.")
+        XCTAssertFalse(state.showError, "Being offline is not an error to dismiss")
+        XCTAssertEqual(fixture.repository.pullPlanCallCount, 1)
+
+        // The same message while online is a real failure, said plainly.
+        let online = VaultBridgeSyncCoordinator(isOnline: { true })
+        await online.sync(repoID: fixture.repoConfig.id, using: state)
+        XCTAssertEqual(online.status(for: fixture.repoConfig.id).phase, .failed)
+        XCTAssertTrue(state.showError)
+    }
+
+    @MainActor
+    func testLeftoverGitLockIsRemovedOnlyWhenOld() async throws {
+        let fm = FileManager.default
+        let fixture = try GitFixtureFactory.make(state: .clean)
+        defer { fixture.cleanup() }
+        let state = AppState(gitRepositoryFactory: { _ in fixture.repository }, loadPersistedState: false)
+        state.repos = [fixture.repoConfig]
+        let vault = state.vaultURL(for: fixture.repoConfig.id)
+        let lock = vault.appendingPathComponent(".git/index.lock")
+        try fm.createDirectory(at: lock.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: vault) }
+
+        // No lock at all: nothing in the way.
+        let nothingThere = await state.clearStaleIndexLock(repoID: fixture.repoConfig.id)
+        XCTAssertTrue(nothingThere)
+
+        // A lock made just now may belong to something still running.
+        try Data().write(to: lock)
+        let fresh = await state.clearStaleIndexLock(repoID: fixture.repoConfig.id)
+        XCTAssertFalse(fresh)
+        XCTAssertTrue(fm.fileExists(atPath: lock.path))
+
+        // One left behind minutes ago is removed.
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-600)], ofItemAtPath: lock.path)
+        let stale = await state.clearStaleIndexLock(repoID: fixture.repoConfig.id)
+        XCTAssertTrue(stale)
+        XCTAssertFalse(fm.fileExists(atPath: lock.path))
+    }
+
+    @MainActor
+    func testRunInterruptedByALeftoverLockClearsItAndFinishes() async throws {
+        let fm = FileManager.default
+        let fixture = try GitFixtureFactory.make(state: .dirty)
+        defer { fixture.cleanup() }
+        fixture.repository.commitLocalErrorQueue = [
+            LocalGitError.libgit2("Write index: failed to create locked file 'index.lock': File exists")
+        ]
+        let state = AppState(gitRepositoryFactory: { _ in fixture.repository }, loadPersistedState: false)
+        state.repos = [fixture.repoConfig]
+        let vault = state.vaultURL(for: fixture.repoConfig.id)
+        let lock = vault.appendingPathComponent(".git/index.lock")
+        try fm.createDirectory(at: lock.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: vault) }
+        try Data().write(to: lock)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-600)], ofItemAtPath: lock.path)
+        let coordinator = VaultBridgeSyncCoordinator()
+
+        await coordinator.sync(repoID: fixture.repoConfig.id, using: state)
+
+        XCTAssertEqual(coordinator.status(for: fixture.repoConfig.id).phase, .complete, coordinator.status(for: fixture.repoConfig.id).message)
+        XCTAssertFalse(fm.fileExists(atPath: lock.path))
+        XCTAssertEqual(fixture.repository.commitLocalCallCount, 2)
+        XCTAssertFalse(state.showError)
+    }
+}
+
+// MARK: - Keeping both versions
+
+extension SyncMDTests {
+    /// A vault with one saved state, a `computer` branch standing in for the
+    /// other device, and this iPhone's own later save, ready to combine.
+    private func makeTwoDeviceVault(
+        prefix: String,
+        base: [String: Data],
+        computer: (_ write: (String, Data?) throws -> Void) throws -> Void,
+        phone: (_ write: (String, Data?) throws -> Void) throws -> Void,
+        beforePhone: ((LocalGitService, URL) async throws -> Void)? = nil
+    ) async throws -> (root: URL, service: LocalGitService) {
+        let fm = FileManager.default
+        let root = try makeTemporaryGitRepository(prefix: prefix)
+        let service = LocalGitService(localURL: root)
+        let write: (String, Data?) throws -> Void = { name, data in
+            let url = root.appendingPathComponent(name)
+            guard let data else { try fm.removeItem(at: url); return }
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url)
+        }
+        try write("Readme.md", Data("vault\n".utf8))
+        for (name, data) in base { try write(name, data) }
+        try await service.stageAll()
+        _ = try await commitLocalFixtureChanges(using: service, message: "Base")
+        let branch = try await service.repoInfo().branch
+        try await service.createBranch(name: "computer"); try await service.switchBranch(name: "computer")
+        try computer(write)
+        try await service.stageAll()
+        _ = try await commitLocalFixtureChanges(using: service, message: "Computer")
+        try await service.switchBranch(name: branch)
+        try await beforePhone?(service, root)
+        try phone(write)
+        try await service.stageAll()
+        _ = try await commitLocalFixtureChanges(using: service, message: "Phone")
+        return (root, service)
+    }
+
+    private func combine(_ service: LocalGitService) async throws -> MergeResult {
+        try await service.mergeBranch(name: "computer", authorName: "Test", authorEmail: "test@example.invalid")
+    }
+
+    private func text(_ root: URL, _ name: String) throws -> String {
+        try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)
+    }
+
+    func testKeepingBothRuleForNoteText() {
+        // A reworded line on both devices: both wordings, the other device's first.
+        XCTAssertEqual(
+            AutomaticCombine.noteKeepingBoth(base: "old wording\n", phone: "phone wording\n", server: "server wording\n"),
+            .init(text: "server wording\nphone wording\n", keptBoth: 1)
+        )
+        // Only the clashing line of a passage is doubled.
+        XCTAssertEqual(
+            AutomaticCombine.noteKeepingBoth(base: "a\nb\nc\n", phone: "a1\nb\nc1\n", server: "a2\nb\nc\n"),
+            .init(text: "a2\na1\nb\nc1\n", keptBoth: 1)
+        )
+        // A passage rewritten to different lengths keeps each whole.
+        XCTAssertEqual(
+            AutomaticCombine.noteKeepingBoth(base: "top\nold\nend\n", phone: "top\np1\np2\nend\n", server: "top\ns1\ns2\ns3\nend\n"),
+            .init(text: "top\ns1\ns2\ns3\np1\np2\nend\n", keptBoth: 1)
+        )
+        // One device deleted the lines the other reworded: the rewording stays.
+        XCTAssertEqual(
+            AutomaticCombine.noteKeepingBoth(base: "top\nold\nend\n", phone: "top\nend\n", server: "top\nnew\nend\n"),
+            .init(text: "top\nnew\nend\n", keptBoth: 1)
+        )
+        // Both created the note with different text.
+        XCTAssertEqual(
+            AutomaticCombine.noteKeepingBoth(base: nil, phone: "a\nphone\n", server: "a\nserver\n"),
+            .init(text: "a\nserver\nphone\n", keptBoth: 1)
+        )
+        // Everything rule B already settles is unchanged and not reported.
+        for (base, phone, server) in [
+            ("- [ ] task\n", "- [x] task\n", "- [ ] task today\n"),
+            ("log\n", "log\nphone line\n", "log\nserver line\n"),
+            ("one\ntwo\n", "ONE\ntwo\n", "one\nTWO\n"),
+        ] {
+            let settled = AutomaticCombine.note(base: base, phone: phone, server: server)
+            XCTAssertNotNil(settled)
+            XCTAssertEqual(AutomaticCombine.noteKeepingBoth(base: base, phone: phone, server: server), .init(text: settled ?? "", keptBoth: 0))
+        }
+        // A clash beside a safe change: the safe one combines, the clash is doubled.
+        XCTAssertEqual(
+            AutomaticCombine.noteKeepingBoth(
+                base: "# T\n- [ ] Stretch\n- [ ] Walk\n",
+                phone: "# T\n- [x] Stretch for 10 minutes\n- [ ] Walk\n",
+                server: "# T\n- [ ] Stretch for 20 minutes\n- [x] Walk\n"
+            ),
+            .init(text: "# T\n- [ ] Stretch for 20 minutes\n- [x] Stretch for 10 minutes\n- [x] Walk\n", keptBoth: 1)
+        )
+        XCTAssertEqual(KeptBothNaming.otherDevicePath(for: "Docs/Scan.pdf", taken: { _ in false }), "Docs/Scan (other device).pdf")
+        XCTAssertEqual(KeptBothNaming.otherDevicePath(for: "Notes", taken: { $0 == "Notes (other device)" }), "Notes (other device 2)")
+    }
+
+    func testClashingNotesKeepBothWithoutAQuestionAndCanBeUndone() async throws {
+        let (root, service) = try await makeTwoDeviceVault(
+            prefix: "SyncMD-KeepBothNotes",
+            base: [
+                "One.md": Data("# One\nold wording\nshared\n".utf8),
+                "Two.md": Data("# Two\nold wording\nshared\n".utf8),
+                "Three.md": Data("# Three\nold wording\nshared\n".utf8),
+            ],
+            computer: { write in
+                for name in ["One", "Two", "Three"] { try write("\(name).md", Data("# \(name)\ncomputer wording\nshared\n".utf8)) }
+                try write("New.md", Data("a\ncomputer\n".utf8))
+            },
+            phone: { write in
+                for name in ["One", "Two", "Three"] { try write("\(name).md", Data("# \(name)\nphone wording\nshared\n".utf8)) }
+                try write("New.md", Data("a\nphone\n".utf8))
+            }
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let result = try await combine(service)
+        XCTAssertEqual(result.kind, .mergeCommitted)
+        XCTAssertEqual(result.keptBoth, 4)
+        for name in ["One", "Two", "Three"] {
+            XCTAssertEqual(try text(root, "\(name).md"), "# \(name)\ncomputer wording\nphone wording\nshared\n")
+        }
+        XCTAssertEqual(try text(root, "New.md"), "a\ncomputer\nphone\n")
+        let session = try await service.conflictSession()
+        XCTAssertFalse(session.isActive)
+        let afterCombine = try await service.repoInfo()
+        XCTAssertEqual(afterCombine.changeCount, 0)
+
+        let records = try await service.keptBothRecords()
+        XCTAssertEqual(Set(records.map(\.path)), ["One.md", "Two.md", "Three.md", "New.md"])
+        XCTAssertEqual(records.first { $0.path == "New.md" }?.kind, .created)
+        XCTAssertEqual(records.first { $0.path == "One.md" }?.kind, .lines)
+        XCTAssertEqual(records.first { $0.path == "One.md" }?.passages, 1)
+        func id(_ path: String) throws -> UUID { try XCTUnwrap(records.first { $0.path == path }?.id) }
+
+        // Either original comes back with one choice.
+        try await service.settleKeptBoth(id: try id("One.md"), choice: .phone)
+        XCTAssertEqual(try text(root, "One.md"), "# One\nphone wording\nshared\n")
+        try await service.settleKeptBoth(id: try id("Two.md"), choice: .other)
+        XCTAssertEqual(try text(root, "Two.md"), "# Two\ncomputer wording\nshared\n")
+        try await service.settleKeptBoth(id: try id("New.md"), choice: .keepBoth)
+        XCTAssertEqual(try text(root, "New.md"), "a\ncomputer\nphone\n")
+
+        // A note edited since is never overwritten by an old version.
+        let edited = "# Three\ncomputer wording\nphone wording\nshared\nand a new line\n"
+        try Data(edited.utf8).write(to: root.appendingPathComponent("Three.md"))
+        do {
+            try await service.settleKeptBoth(id: try id("Three.md"), choice: .phone)
+            XCTFail("An edited note must be left alone")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("changed since"), error.localizedDescription)
+        }
+        XCTAssertEqual(try text(root, "Three.md"), edited)
+        let remaining = try await service.keptBothRecords()
+        XCTAssertTrue(remaining.isEmpty)
+
+        // The choices save like any other edit: no safety pause.
+        let info = try await service.repoInfo()
+        XCTAssertEqual(Set(info.statusEntries.map(\.path)), ["One.md", "Two.md", "Three.md"])
+        try await service.stageChanges(info.statusEntries, lfsAutoTrack: true)
+        _ = try await commitLocalFixtureChanges(using: service, message: "Chosen")
+    }
+
+    func testADeletedNoteTheOtherDeviceEditedIsKept() async throws {
+        let long = (0..<12).map { "line \($0)" }.joined(separator: "\n") + "\n"
+        let (root, service) = try await makeTwoDeviceVault(
+            prefix: "SyncMD-KeepEdited",
+            base: ["DeletedHere.md": Data(long.utf8), "DeletedThere.md": Data(long.utf8)],
+            computer: { write in
+                try write("DeletedHere.md", Data((long + "computer edit\n").utf8))
+                try write("DeletedThere.md", nil)
+            },
+            phone: { write in
+                try write("DeletedHere.md", nil)
+                try write("DeletedThere.md", Data((long + "phone edit\n").utf8))
+            }
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let result = try await combine(service)
+        XCTAssertEqual(result.keptBoth, 2)
+        XCTAssertEqual(try text(root, "DeletedHere.md"), long + "computer edit\n")
+        XCTAssertEqual(try text(root, "DeletedThere.md"), long + "phone edit\n")
+        let afterCombine = try await service.repoInfo()
+        XCTAssertEqual(afterCombine.changeCount, 0)
+
+        let records = try await service.keptBothRecords()
+        let here = try XCTUnwrap(records.first { $0.path == "DeletedHere.md" })
+        let there = try XCTUnwrap(records.first { $0.path == "DeletedThere.md" })
+        XCTAssertEqual(here.kind, .editedOverDelete); XCTAssertTrue(here.deletedHere)
+        XCTAssertEqual(there.kind, .editedOverDelete); XCTAssertFalse(there.deletedHere)
+
+        // Choosing the edit changes nothing; choosing the deletion removes it.
+        try await service.settleKeptBoth(id: there.id, choice: .phone)
+        XCTAssertEqual(try text(root, "DeletedThere.md"), long + "phone edit\n")
+        try await service.settleKeptBoth(id: here.id, choice: .phone)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("DeletedHere.md").path))
+        let info = try await service.repoInfo()
+        XCTAssertEqual(info.statusEntries.map(\.path), ["DeletedHere.md"])
+        try await service.stageChanges(info.statusEntries, lfsAutoTrack: true)
+        _ = try await commitLocalFixtureChanges(using: service, message: "Deleted after all")
+    }
+
+    func testAnAttachmentChangedOnBothDevicesKeepsBothRealFiles() async throws {
+        let fm = FileManager.default
+        let original = Data((0..<6000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let fromComputer = Data((0..<6100).map { UInt8(truncatingIfNeeded: $0 &* 29 &+ 1) })
+        let fromPhone = Data((0..<6200).map { UInt8(truncatingIfNeeded: $0 &* 23 &+ 2) })
+        func pointer(_ data: Data) -> GitLFSPointer { GitLFSPointer(oid: GitLFSPointer.sha256Hex(for: data), size: Int64(data.count)) }
+        func cache(_ data: Data, in root: URL) throws {
+            let url = lfsObjectURL(repoURL: root, pointer: pointer(data))
+            guard !fm.fileExists(atPath: url.path) else { return }
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url)
+        }
+        let (root, service) = try await makeTwoDeviceVault(
+            prefix: "SyncMD-KeepBothFiles",
+            base: [
+                ".gitattributes": Data("*.pdf filter=lfs diff=lfs merge=lfs -text\n".utf8),
+                // Saved the way it travels: a small pointer standing in for the file.
+                "Docs/Scan.pdf": Data(pointer(original).serializedString.utf8),
+                "Board.canvas": Data("{\"nodes\":[]}\n".utf8),
+            ],
+            computer: { write in
+                try write("Docs/Scan.pdf", Data(pointer(fromComputer).serializedString.utf8))
+                try write("Board.canvas", Data("{\"nodes\":[\"computer\"]}\n".utf8))
+            },
+            phone: { write in
+                try write("Docs/Scan.pdf", fromPhone)
+                try write("Board.canvas", Data("{\"nodes\":[\"phone\"]}\n".utf8))
+            },
+            beforePhone: { service, root in
+                // The phone has the real attachment, as it does after a sync.
+                try cache(original, in: root)
+                _ = try await service.confirmSync(pat: "", reusing: nil)
+                XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Docs/Scan.pdf")), original)
+            }
+        )
+        defer { try? fm.removeItem(at: root) }
+
+        let result: MergeResult
+        do { result = try await combine(service) } catch { XCTFail("combine: \(error)"); return }
+        XCTAssertEqual(result.keptBoth, 2)
+        // The other device's attachment arrives as its real file.
+        try cache(fromComputer, in: root)
+        let confirmed = try await service.confirmSync(pat: "", reusing: nil)
+        XCTAssertEqual(confirmed.changeCount, 0, "\(confirmed.statusEntries.map(\.path))")
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Docs/Scan.pdf")), fromPhone)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Docs/Scan (other device).pdf")), fromComputer)
+        XCTAssertEqual(try text(root, "Board.canvas"), "{\"nodes\":[\"phone\"]}\n")
+        XCTAssertEqual(try text(root, "Board (other device).canvas"), "{\"nodes\":[\"computer\"]}\n")
+        // Neither attachment's bytes were copied into Git.
+        let stored = looseObjectNames(repoURL: root)
+        XCTAssertFalse(stored.contains(gitBlobName(for: fromPhone)))
+        XCTAssertFalse(stored.contains(gitBlobName(for: fromComputer)))
+
+        let records = try await service.keptBothRecords()
+        let scan = try XCTUnwrap(records.first { $0.path == "Docs/Scan.pdf" })
+        let board = try XCTUnwrap(records.first { $0.path == "Board.canvas" })
+        XCTAssertEqual(scan.kind, .file); XCTAssertEqual(scan.otherPath, "Docs/Scan (other device).pdf")
+
+        // Use the other device's attachment; keep only this iPhone's board.
+        try await service.settleKeptBoth(id: scan.id, choice: .other)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Docs/Scan.pdf")), fromComputer)
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("Docs/Scan (other device).pdf").path))
+        try await service.settleKeptBoth(id: board.id, choice: .phone)
+        XCTAssertEqual(try text(root, "Board.canvas"), "{\"nodes\":[\"phone\"]}\n")
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("Board (other device).canvas").path))
+        let info = try await service.repoInfo()
+        XCTAssertEqual(Set(info.statusEntries.map(\.path)), ["Docs/Scan.pdf", "Docs/Scan (other device).pdf", "Board (other device).canvas"])
+        try await service.stageChanges(info.statusEntries, lfsAutoTrack: true)
+        _ = try await commitLocalFixtureChanges(using: service, message: "Chosen")
+    }
+
+    func testAFileRenamedTwoWaysStillAsks() async throws {
+        let body = (0..<30).map { "a line that makes this note recognisable \($0)" }.joined(separator: "\n") + "\n"
+        let (root, service) = try await makeTwoDeviceVault(
+            prefix: "SyncMD-RenamedTwoWays",
+            base: ["Plan.md": Data(body.utf8)],
+            computer: { write in try write("Plan.md", nil); try write("Plan (computer name).md", Data(body.utf8)) },
+            phone: { write in try write("Plan.md", nil); try write("Plan (phone name).md", Data(body.utf8)) }
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            _ = try await combine(service)
+            XCTFail("Two different names for one note need a person")
+        } catch LocalGitError.mergeConflictsDetected {
+        }
+        let records = try await service.keptBothRecords()
+        XCTAssertTrue(records.isEmpty)
+    }
+}
+
+// MARK: - Syncing without being asked
+
+@MainActor
+private final class FakeRefreshTask: BackgroundRefreshTask {
+    var expirationHandler: (() -> Void)?
+    var completions: [Bool] = []
+    func setTaskCompleted(success: Bool) { completions.append(success) }
+}
+
+extension SyncMDTests {
+    @MainActor
+    func testBackgroundRefreshRunsASyncAndReportsItOnce() async throws {
+        let task = FakeRefreshTask()
+        var ran = 0
+        VaultBridgeBackgroundRefresh.run(task) { ran += 1; return true }
+        for _ in 0..<200 where task.completions.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(ran, 1)
+        XCTAssertEqual(task.completions, [true])
+        XCTAssertNil(task.expirationHandler)
+    }
+
+    @MainActor
+    func testBackgroundRefreshStopsCleanlyWhenTimeIsUp() async throws {
+        let task = FakeRefreshTask()
+        var sawCancellation = false
+        var finishedItsStep = false
+        VaultBridgeBackgroundRefresh.run(task) {
+            // A long sync: it notices the stop at its next checkpoint and
+            // still gets to finish the step it is in.
+            while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
+            sawCancellation = true
+            await Task.yield()
+            finishedItsStep = true
+            return true
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(task.completions.isEmpty)
+        let expire = try XCTUnwrap(task.expirationHandler)
+        expire()
+        for _ in 0..<200 where task.completions.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(sawCancellation)
+        XCTAssertTrue(finishedItsStep, "The work is awaited, not abandoned")
+        XCTAssertEqual(task.completions, [false], "Reported once, as not finished")
+    }
+
+    @MainActor
+    func testEditsSyncOnTheirOwnOnceTheySettleWhileTheAppIsOpen() async throws {
+        let fixture = try GitFixtureFactory.make(state: .clean)
+        defer { fixture.cleanup() }
+        var config = fixture.repoConfig
+        config.autoSyncEnabled = true
+        config.gitState.lastRemoteCheckDate = Date()
+        let state = AppState(gitRepositoryFactory: { _ in fixture.repository }, loadPersistedState: false)
+        state.repos = [config]
+        let id = config.id
+        let coordinator = VaultBridgeSyncCoordinator(isOnline: { true })
+        let start = Date()
+        func at(_ seconds: TimeInterval) -> Bool { coordinator.shouldSyncWhileOpen(repoID: id, using: state, now: start.addingTimeInterval(seconds)) }
+        func edits(_ paths: [String]) {
+            state.statusEntriesByRepo[id] = paths.map { GitStatusEntry(path: $0, indexStatus: nil, workTreeStatus: .modified) }
+        }
+
+        // Nothing changed and the server was checked just now: nothing to do.
+        state.statusEntriesByRepo[id] = []
+        state.syncStateByRepo[id] = .upToDate
+        XCTAssertFalse(at(0))
+
+        // An edit appears: wait for it to sit still, then sync by itself.
+        edits(["Note.md"])
+        XCTAssertFalse(at(15), "First sight of the edit")
+        XCTAssertFalse(at(20), "Not settled yet")
+        // Still typing: another note joins, so the wait starts again.
+        edits(["Note.md", "Other.md"])
+        XCTAssertFalse(at(30))
+        XCTAssertTrue(at(45), "Unchanged for 15 seconds")
+        // Never twice in a row for the same moment.
+        XCTAssertFalse(at(46))
+        XCTAssertFalse(at(61))
+
+        // Ten minutes without a server check brings one, with nothing edited.
+        state.statusEntriesByRepo[id] = []
+        XCTAssertFalse(at(300))
+        state.repos[0].gitState.lastRemoteCheckDate = start.addingTimeInterval(-700)
+        XCTAssertTrue(at(301))
+        state.repos[0].gitState.lastRemoteCheckDate = start.addingTimeInterval(301)
+
+        // Saved work that has not been uploaded goes up without a tap.
+        state.syncStateByRepo[id] = .ahead
+        XCTAssertTrue(at(400))
+        state.syncStateByRepo[id] = .upToDate
+
+        // Never while a check is waiting for a person, or with auto-sync off.
+        edits(["Note.md"])
+        _ = at(500)
+        state.safetyReviewByRepo[id] = SyncSafetyReview(paths: ["Note.md"], fingerprint: "test")
+        XCTAssertFalse(at(600))
+        state.safetyReviewByRepo[id] = nil
+        _ = at(700)
+        state.repos[0].autoSyncEnabled = false
+        XCTAssertFalse(at(800))
+        state.repos[0].autoSyncEnabled = true
+
+        // Offline: nothing is attempted; the connection returning does it.
+        let offline = VaultBridgeSyncCoordinator(isOnline: { false })
+        _ = offline.shouldSyncWhileOpen(repoID: id, using: state, now: start)
+        XCTAssertFalse(offline.shouldSyncWhileOpen(repoID: id, using: state, now: start.addingTimeInterval(60)))
     }
 }

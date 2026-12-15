@@ -49,10 +49,16 @@ when a person must choose: **Review your files**.
   HEAD in `refs/vaultbridge/recovery/…` plus dirty and untracked files in a stash.
   Restoring that backup protects the current files the same way first, so it is
   always reversible.
-- Every conflict requires an explicit choice. Revert lives in the expert drawer.
+- A true clash keeps both versions and says so afterwards
+  ([SYNC_RULES.md](SYNC_RULES.md), rule C). Only a file renamed two different
+  ways, or a branch merged by hand, asks for a choice. Revert lives in the
+  expert drawer.
 
 Automatic sync performs checkpoint → fetch → classify → merge → normal push.
-It stops for conflicts, credentials, host trust, or recovery approval. Runs are
+It stops only for sign-in, host trust, a safety check, a file renamed two ways,
+or recovery approval. Notes still being written, a server that moved during
+the upload, a lost connection and a leftover Git lock are handled inside the
+run or retried quietly. Runs are
 journaled without filenames, URLs, credentials, or document contents. Work that
 leaves the foreground holds a background assertion whose expiration cancels the
 work cleanly and, on iOS 26, may continue as a system continued-processing task.
@@ -67,12 +73,16 @@ local; automatic retries back off. iOS controls when background work can run.
 Edits that fit together are combined automatically, following
 [SYNC_RULES.md](SYNC_RULES.md): changes on different lines, a tick plus a
 rewording, lines both devices added, and Obsidian settings all combine with no
-question. When both devices reworded the same line, one card shows the text
-before and on each device with the changed words marked. Tap **Keep iPhone’s**,
-**Keep other’s** or **Keep both**; the last choice saves and uploads by itself.
-Both histories remain protected, and the note never shows conflict markers.
-**More options** keeps the detailed tools: whole-file choices, manual editing
-and separate files.
+question. When both devices reworded the same line, both wordings are kept
+(the other device’s first) and the sync carries on. The vault then shows
+**Kept both versions in N files** with **Review** and **Dismiss**; Review
+offers keep both, this iPhone’s only, or the other device’s only for each
+file. An attachment changed on both devices keeps this iPhone’s file and saves
+the other beside it as `name (other device).ext`. Both histories remain
+protected, and a note never shows conflict markers. The one-card choice
+(**Keep iPhone’s**, **Keep other’s**, **Keep both**, with **More options** for
+whole-file choices, manual editing and separate files) remains for a file
+renamed two different ways and for a branch merged by hand.
 
 Ordinary editing of a note that arrived from another device saves without a
 prompt. A save pauses only when a note goes back to an older version, loses

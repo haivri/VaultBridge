@@ -216,6 +216,15 @@ final class VaultBridgeSyncCoordinator {
 
     private(set) var statusByRepo: [UUID: VaultBridgeSyncStatus] = [:]
     private(set) var isSyncingAll = false
+    /// The system's view of the connection; replaced in tests.
+    @ObservationIgnored private let isOnline: () -> Bool
+    @ObservationIgnored private var waitingForConnection: Set<UUID> = []
+    @ObservationIgnored private weak var stateForReconnect: AppState?
+    @ObservationIgnored private var listensForReconnect = false
+
+    init(isOnline: @escaping () -> Bool = { SyncConnectivity.shared.isOnline }) {
+        self.isOnline = isOnline
+    }
     private var lastForegroundSync: Date?
     private var retryTasks: [UUID: Task<Void, Never>] = [:]
     private var retryCounts: [UUID: Int] = [:]
@@ -349,8 +358,42 @@ final class VaultBridgeSyncCoordinator {
             }
         }
 
-        await update(repo: repo, phase: .inspecting, message: "Checking this phone")
-        do {
+        // Set when a pass finished a combine or put sheltered edits back
+        // before its normal steps, and when any pass saved something.
+        var repairedFirst = false
+        var committed = false
+        var repairs: [SyncFailure: Int] = [:]
+
+        /// Ends the run with the right status for a failure, unless the run
+        /// can still repair it: then the failure comes back to be repaired.
+        func settle(_ failure: SyncFailure, message: String, alertsPerson: Bool = false) async -> SyncFailure? {
+            if repairs[failure, default: 0] < failure.repairsPerRun { return failure }
+            switch failure {
+            case .cancelled:
+                await update(repo: repo, phase: .idle, message: message)
+            case .needsPerson:
+                if alertsPerson, !automatic, !(state.syncErrorByRepo[repoID].map(Self.isHostKeyPrompt) ?? false) {
+                    state.showError(message: message, category: "vaultbridge")
+                }
+                await stopForAttention(message)
+            case .waitForConnection:
+                waitForConnection(repoID: repoID, using: state)
+                await update(repo: repo, phase: .idle, message: "No connection. Your work is saved on this iPhone and uploads when you’re back online.", retrySuggested: true)
+            case .saveAgain:
+                await update(repo: repo, phase: .idle, message: "Notes are still being written. VaultBridge syncs again in a moment.", retrySuggested: true)
+            case .combineAgain:
+                await update(repo: repo, phase: .idle, message: "The server kept changing. Your work is saved on this iPhone; syncing again shortly.", retrySuggested: true)
+            case .clearStaleLock, .failed:
+                presentSyncError(message, using: state, automatic: automatic)
+                await update(repo: repo, phase: .failed, message: message, retrySuggested: true)
+            }
+            return nil
+        }
+
+        /// One attempt at the whole run. Returns a failure this run can still
+        /// repair, or nil once the run has ended, well or badly.
+        func pass() async throws -> SyncFailure? {
+            await update(repo: repo, phase: .inspecting, message: "Checking this phone")
             var info = try await state.inspectRepositoryForVaultBridge(repoID: repoID)
             if !info.commitSHA.isEmpty {
                 checkpointSHAByRepo[repoID] = info.commitSHA
@@ -373,7 +416,7 @@ final class VaultBridgeSyncCoordinator {
                 } else {
                     await update(repo: repo, phase: .idle, message: "Saved here. Last server check is shown below.")
                 }
-                return
+                return nil
             }
 
             // An interrupted combine whose choices have all been made only
@@ -381,9 +424,6 @@ final class VaultBridgeSyncCoordinator {
             // what "complete merge" means.
             await state.loadConflictSession(repoID: repoID)
             var session = state.conflictSessionByRepo[repoID] ?? .none
-            // Set when this run finished a combine or put sheltered edits
-            // back before its normal steps.
-            var repairedFirst = false
             if session.kind == .merge, !session.hasConflicts {
                 repairedFirst = true
                 await update(repo: repo, phase: .reconciling, message: "Finishing the combine")
@@ -403,7 +443,7 @@ final class VaultBridgeSyncCoordinator {
                     detail: "kind=\(session.kind.rawValue) files=\(session.unmergedPaths.count)"
                 )
                 await stopForAttention(Self.attentionMessage(for: session))
-                return
+                return nil
             }
 
             // Edits sheltered by an earlier combine or replacement go back
@@ -418,11 +458,10 @@ final class VaultBridgeSyncCoordinator {
                     let message = state.pullOutcomeByRepo[repoID]?.message
                         ?? "Sheltered edits could not be put back yet."
                     await stopForAttention(message)
-                    return
+                    return nil
                 }
             }
 
-            var committed = false
             var checkpointPass = 0
             var lastPassCommitted = true
             var entryStatesByPass: [Set<String>] = [Self.entryStateSet(info.statusEntries)]
@@ -479,13 +518,13 @@ final class VaultBridgeSyncCoordinator {
                     await stopForAttention(count == 1
                         ? "Git reports 1 file inconsistently. VaultBridge stopped before creating another duplicate save. Open Git Tools for details."
                         : "Git reports \(count) files inconsistently. VaultBridge stopped before creating another duplicate save. Open Git Tools for details.")
-                    return
+                    return nil
                 }
                 if !lastPassCommitted {
                     await stopForAttention(count == 1
                         ? "1 file could not be saved on this phone. Open Git Tools to see it."
                         : "\(count) files could not be saved on this phone. Open Git Tools to see them.")
-                    return
+                    return nil
                 }
                 // Every pass saved something and files are still moving. What
                 // is saved is worth uploading now; the rest is picked up by
@@ -499,29 +538,30 @@ final class VaultBridgeSyncCoordinator {
             await update(repo: repo, phase: .fetching, message: "Checking the server")
             guard await state.pullWithMerge(
                 repoID: repoID,
-                presentsErrors: !automatic,
+                presentsErrors: false,
                 refreshStatus: false,
                 onPhase: { phase in
                     await self.update(repo: repo, phase: phase, message: phase.activity)
                 }
             ) else {
                 let outcome = state.pullOutcomeByRepo[repoID]
-                let needsAttention = outcome?.kind == .mergeConflicts
-                    || outcome?.kind == .blockedByLocalChanges
-                    || outcome?.kind == .diverged
-                let message = outcome?.message ?? "The server could not be checked"
-                if needsAttention || state.syncNeedsUserActionByRepo[repoID] == true {
-                    await stopForAttention(message)
-                } else if outcome?.kind == .cancelled {
-                    await update(repo: repo, phase: .idle, message: message)
-                } else {
-                    await update(repo: repo, phase: .failed, message: message, retrySuggested: true)
-                }
-                return
+                let failure = SyncFailure.classify(
+                    outcome: outcome?.kind,
+                    error: state.syncErrorByRepo[repoID],
+                    needsUserAction: state.syncNeedsUserActionByRepo[repoID] == true,
+                    isOnline: isOnline()
+                )
+                return await settle(
+                    failure,
+                    message: outcome?.message ?? "The server could not be checked",
+                    alertsPerson: state.syncErrorByRepo[repoID] != nil
+                )
             }
 
             state.markVaultBridgeRemoteCheckSucceeded(repoID: repoID)
             let pullKind = state.pullOutcomeByRepo[repoID]?.kind
+            // A combine may have kept both versions somewhere; show it after.
+            if pullKind == .merged { await state.refreshKeptBoth(repoID: repoID) }
             let localHasCommits = !(state.repo(id: repoID)?.gitState.commitSHA ?? "").isEmpty
             let shouldPush: Bool
             switch pullKind {
@@ -538,7 +578,7 @@ final class VaultBridgeSyncCoordinator {
                 await update(repo: repo, phase: .pushing, message: "Uploading to the server")
                 guard await state.pushCurrentBranch(
                     repoID: repoID,
-                    presentsErrors: !automatic,
+                    presentsErrors: false,
                     refreshStatus: false,
                     preflightFetch: false
                 ) else {
@@ -546,15 +586,17 @@ final class VaultBridgeSyncCoordinator {
                     // push starts, so this is the typed failure for THIS repo.
                     let pushError = state.pushErrorByRepo[repoID]
                     let outcome = state.pullOutcomeByRepo[repoID]
-                    let message = pushError?.message ?? outcome?.message ?? "Upload could not be completed"
-                    if pushError?.isLFSRepairEligible == true || outcome?.kind == .diverged || state.syncNeedsUserActionByRepo[repoID] == true {
-                        await stopForAttention(message)
-                    } else if outcome?.kind == .cancelled {
-                        await update(repo: repo, phase: .idle, message: message)
-                    } else {
-                        await update(repo: repo, phase: .failed, message: message, retrySuggested: true)
-                    }
-                    return
+                    let failure = pushError?.isLFSRepairEligible == true ? SyncFailure.needsPerson : SyncFailure.classify(
+                        outcome: outcome?.kind,
+                        error: state.syncErrorByRepo[repoID],
+                        needsUserAction: state.syncNeedsUserActionByRepo[repoID] == true,
+                        isOnline: isOnline()
+                    )
+                    return await settle(
+                        failure,
+                        message: pushError?.message ?? outcome?.message ?? "Upload could not be completed",
+                        alertsPerson: state.syncErrorByRepo[repoID] != nil
+                    )
                 }
             }
 
@@ -569,14 +611,14 @@ final class VaultBridgeSyncCoordinator {
             let verified = try await state.confirmRepositoryForVaultBridge(repoID: repoID, reusing: nothingMoved ? info : nil)
             if verified.changeCount > 0 || stillChangingCount > 0 {
                 await update(repo: repo, phase: .idle, message: "Saved work is uploaded. New edits are waiting to sync.", retrySuggested: true)
-                return
+                return nil
             }
             guard verified.syncState == .upToDate,
                   !verified.commitSHA.isEmpty,
                   verified.commitSHA == verified.remoteCommitSHA,
                   state.shelteredEditsByRepo[repoID] == nil else {
                 await update(repo: repo, phase: .idle, message: "Saved here. The server changed again; checking on the next sync.", retrySuggested: true)
-                return
+                return nil
             }
             state.markVaultBridgeVerificationSucceeded(repoID: repoID, sha: verified.commitSHA)
             state.safetyReviewByRepo.removeValue(forKey: repoID)
@@ -584,34 +626,64 @@ final class VaultBridgeSyncCoordinator {
             // Automatic successes are deliberately quiet. The persistent card
             // carries the result; notifications are reserved for useful choices.
 
-        } catch let error as LocalGitError {
-            if case .suspiciousChanges(let review) = error {
-                state.safetyReviewByRepo[repoID] = review
-                // Reasons and counts only: never paths or note text.
-                let reasons = Set((review.details ?? []).map(\.reason)).sorted().joined(separator: "; ")
-                DebugLogger.shared.warning(
-                    "vaultbridge",
-                    "Saving paused for a check",
-                    detail: "files=\(review.paths.count) reasons=\(reasons.isEmpty ? "many files deleted at once" : reasons)"
-                )
-                await stopForAttention(error.localizedDescription)
-            } else if case .authenticationFailed = error {
-                await stopForAttention("Sign in again to finish uploading. Your saved work stays on this iPhone.")
-            } else if case .sshHostKeyTrustRequired = error {
-                await stopForAttention("Verify the server identity before syncing. Your saved work stays on this iPhone.")
-            } else if error.requiresUserAction {
-                await stopForAttention(error.localizedDescription)
-            } else {
-                presentSyncError(error.localizedDescription, using: state, automatic: automatic)
-                await update(repo: repo, phase: .failed, message: error.localizedDescription, retrySuggested: true)
+            return nil
+        }
+
+        while true {
+            let repairable: SyncFailure?
+            do {
+                repairable = try await pass()
+            } catch let error as LocalGitError {
+                if case .suspiciousChanges(let review) = error {
+                    state.safetyReviewByRepo[repoID] = review
+                    // Reasons and counts only: never paths or note text.
+                    let reasons = Set((review.details ?? []).map(\.reason)).sorted().joined(separator: "; ")
+                    DebugLogger.shared.warning(
+                        "vaultbridge",
+                        "Saving paused for a check",
+                        detail: "files=\(review.paths.count) reasons=\(reasons.isEmpty ? "many files deleted at once" : reasons)"
+                    )
+                    await stopForAttention(error.localizedDescription)
+                    return
+                }
+                let message: String
+                switch error {
+                case .authenticationFailed: message = "Sign in again to finish uploading. Your saved work stays on this iPhone."
+                case .sshHostKeyTrustRequired: message = "Verify the server identity before syncing. Your saved work stays on this iPhone."
+                default: message = error.localizedDescription
+                }
+                repairable = await settle(SyncFailure.classify(error, isOnline: isOnline()), message: message)
+            } catch is CancellationError {
+                // An abandoned pull-to-refresh or torn-down task is not a failure;
+                // return the card to idle without raising an alert.
+                await update(repo: repo, phase: .idle, message: "Sync cancelled")
+                return
+            } catch {
+                repairable = await settle(SyncFailure.classify(error, isOnline: isOnline()), message: error.localizedDescription)
             }
-        } catch is CancellationError {
-            // An abandoned pull-to-refresh or torn-down task is not a failure;
-            // return the card to idle without raising an alert.
-            await update(repo: repo, phase: .idle, message: "Sync cancelled")
-        } catch {
-            presentSyncError(error.localizedDescription, using: state, automatic: automatic)
-            await update(repo: repo, phase: .failed, message: error.localizedDescription, retrySuggested: true)
+            guard let repair = repairable else { return }
+
+            // Repair it and go round again. Nothing here asks anyone anything.
+            let attempt = repairs[repair, default: 0] + 1
+            repairs[repair] = attempt
+            DebugLogger.shared.info("vaultbridge", "Sync repairing itself", detail: "kind=\(repair) attempt=\(attempt)")
+            switch repair {
+            case .saveAgain:
+                // Give the app that is writing a moment to finish its file.
+                try? await Task.sleep(for: .milliseconds(350 * attempt))
+            case .clearStaleLock:
+                guard await state.clearStaleIndexLock(repoID: repoID) else {
+                    presentSyncError("Another save is still finishing on this iPhone. Sync again in a moment.", using: state, automatic: automatic)
+                    await update(repo: repo, phase: .failed, message: "Another save is still finishing on this iPhone. Sync again in a moment.", retrySuggested: true)
+                    return
+                }
+            default:
+                break
+            }
+            if Task.isCancelled {
+                await update(repo: repo, phase: .idle, message: "Sync cancelled")
+                return
+            }
         }
     }
 
@@ -679,6 +751,110 @@ final class VaultBridgeSyncCoordinator {
         DebugLogger.shared.info("vaultbridge", "Sync run finished", detail: summary.logDetail)
     }
 
+    // MARK: - While the app is open
+
+    /// How long edits must sit unchanged before they are synced on their own.
+    static let editsSettleInterval: TimeInterval = 15
+    /// The least time between two syncs this loop starts for one vault.
+    static let openSyncMinimumGap: TimeInterval = 45
+
+    @ObservationIgnored private var settlingEdits: [UUID: (fingerprint: Set<String>, since: Date)] = [:]
+    @ObservationIgnored private var lastOpenSync: [UUID: Date] = [:]
+
+    /// Called after each look at a vault's files while the app is on screen.
+    /// True when an automatic sync should start now: edits have sat
+    /// unchanged for a moment, saved work is waiting to upload, or the
+    /// server has not been checked for ten minutes. Never while a person's
+    /// answer is awaited or anything else is running.
+    func shouldSyncWhileOpen(repoID: UUID, using state: AppState, now: Date = Date()) -> Bool {
+        guard let repo = state.repo(id: repoID), repo.isCloned, repo.autoSyncEnabled, !state.isDemoMode,
+              !isSyncingAll, !state.isSyncing, !status(for: repoID).isRunning,
+              status(for: repoID).phase != .attention,
+              state.safetyReviewByRepo[repoID] == nil,
+              state.conflictSessionByRepo[repoID]?.isActive != true,
+              retryTasks[repoID] == nil,
+              isOnline(),
+              !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+            settlingEdits[repoID] = nil
+            return false
+        }
+        if let last = lastOpenSync[repoID], now.timeIntervalSince(last) < Self.openSyncMinimumGap { return false }
+        let entries = state.statusEntriesByRepo[repoID] ?? []
+        guard !entries.isEmpty else {
+            settlingEdits[repoID] = nil
+            let lastCheck = repo.gitState.lastRemoteCheckDate ?? .distantPast
+            guard state.syncStateByRepo[repoID] == .ahead
+                    || now.timeIntervalSince(lastCheck) >= Self.automaticRemoteCheckInterval else { return false }
+            lastOpenSync[repoID] = now
+            return true
+        }
+        let fingerprint = Self.entryStateSet(entries)
+        guard let settling = settlingEdits[repoID], settling.fingerprint == fingerprint else {
+            settlingEdits[repoID] = (fingerprint, now)
+            return false
+        }
+        guard now.timeIntervalSince(settling.since) >= Self.editsSettleInterval else { return false }
+        settlingEdits[repoID] = nil
+        lastOpenSync[repoID] = now
+        return true
+    }
+
+    /// Runs for as long as the app is on screen: looks at each vault every
+    /// 15 seconds and syncs the ones that are ready, so nobody has to tap.
+    func runWhileOpen(using state: AppState) async {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        for repo in state.repos where repo.isCloned { await state.refreshKeptBoth(repoID: repo.id) }
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            guard UIApplication.shared.applicationState == .active else { continue }
+            for repo in state.repos where repo.isCloned && repo.autoSyncEnabled {
+                if Task.isCancelled { return }
+                if shouldSyncWhileOpen(repoID: repo.id, using: state) {
+                    let repoID = repo.id
+                    _ = await VaultBridgeBackgroundExecution.shared.runAutomatic(title: "Automatic VaultBridge sync") { [weak self, weak state] in
+                        guard let self, let state, !self.isSyncingAll, !state.isSyncing else { return false }
+                        await self.syncRepository(repoID: repoID, using: state, automatic: true)
+                        return true
+                    }
+                } else if !isSyncingAll, !state.isSyncing, !status(for: repo.id).isRunning {
+                    state.detectChanges(repoID: repo.id, skipIfRecentlyStartedWithin: 14)
+                }
+            }
+        }
+    }
+
+    private static func isHostKeyPrompt(_ error: any Error) -> Bool {
+        if case LocalGitError.sshHostKeyTrustRequired = error { return true }
+        return false
+    }
+
+    /// Remembers that this vault is waiting for the connection, and syncs it
+    /// as soon as the connection returns.
+    private func waitForConnection(repoID: UUID, using state: AppState) {
+        waitingForConnection.insert(repoID)
+        stateForReconnect = state
+        guard !listensForReconnect else { return }
+        listensForReconnect = true
+        SyncConnectivity.shared.onReconnect { [weak self] in
+            Task { @MainActor in await self?.connectionReturned() }
+        }
+    }
+
+    func connectionReturned() async {
+        let waiting = waitingForConnection
+        guard !waiting.isEmpty, let state = stateForReconnect,
+              UIApplication.shared.applicationState != .background else { return }
+        waitingForConnection = []
+        DebugLogger.shared.info("vaultbridge", "Connection returned; syncing what was waiting", detail: "vaults=\(waiting.count)")
+        _ = await VaultBridgeBackgroundExecution.shared.runAutomatic(title: "Automatic VaultBridge sync") { [weak self, weak state] in
+            guard let self, let state, !self.isSyncingAll, !state.isSyncing else { return false }
+            for repoID in waiting where state.repo(id: repoID)?.autoSyncEnabled == true {
+                await self.syncRepository(repoID: repoID, using: state, automatic: true)
+            }
+            return true
+        }
+    }
+
     private func scheduleRetryIfNeeded(repoID: UUID, using state: AppState) {
         guard status(for: repoID).retrySuggested,
               state.repo(id: repoID)?.autoSyncEnabled == true,
@@ -736,6 +912,53 @@ extension AppState {
         repos[index].gitState.verifiedCommitSHA = sha
         repos[index].gitState.lastVerifiedDate = Date()
         markVaultBridgeRemoteCheckSucceeded(repoID: repoID)
+    }
+
+    /// Reads the list of files kept both ways. A small local file; no scan.
+    func refreshKeptBoth(repoID: UUID) async {
+        guard repo(id: repoID)?.isCloned == true, !isDemoMode,
+              let serialized = try? serializedRepository(repoID: repoID) else { return }
+        let records = (try? await serialized.withLease { try await $0.keptBothRecords() }) ?? []
+        if keptBothByRepo[repoID] != records { keptBothByRepo[repoID] = records.isEmpty ? nil : records }
+    }
+
+    /// Acts on one kept-both file, or on all of them with `id` nil.
+    /// Returns a plain sentence when something could not be changed.
+    @discardableResult
+    func settleKeptBoth(repoID: UUID, id: UUID?, choice: KeptBothChoice) async -> String? {
+        guard let serialized = try? serializedRepository(repoID: repoID) else { return nil }
+        let ids = id.map { [$0] } ?? (keptBothByRepo[repoID] ?? []).map(\.id)
+        var problem: String?
+        for recordID in ids {
+            do {
+                try await serialized.withLease { try await $0.settleKeptBoth(id: recordID, choice: choice) }
+            } catch {
+                problem = error.localizedDescription
+            }
+        }
+        await refreshKeptBoth(repoID: repoID)
+        if choice != .keepBoth { detectChanges(repoID: repoID) }
+        return problem
+    }
+
+    /// Removes a Git lock an interrupted operation left behind. Runs with the
+    /// vault's lease held, so nothing in this app is using the lock, and
+    /// only touches one old enough that nothing else can be either.
+    func clearStaleIndexLock(repoID: UUID, olderThan age: TimeInterval = 120) async -> Bool {
+        guard repo(id: repoID)?.isCloned == true, let serialized = try? serializedRepository(repoID: repoID) else { return false }
+        let lockURL = vaultURL(for: repoID).appendingPathComponent(".git/index.lock")
+        let removed: Bool? = try? await serialized.withLease { _ in
+            guard let modified = (try? FileManager.default.attributesOfItem(atPath: lockURL.path))?[.modificationDate] as? Date else {
+                // Already gone: the retry can go ahead.
+                return !FileManager.default.fileExists(atPath: lockURL.path)
+            }
+            let seconds = Date().timeIntervalSince(modified)
+            guard seconds >= age else { return false }
+            try FileManager.default.removeItem(at: lockURL)
+            DebugLogger.shared.warning("vaultbridge", "Removed a leftover Git lock", detail: "age=\(Int(seconds))s")
+            return true
+        }
+        return removed ?? false
     }
 
     /// The last step of a sync run: attachments and state, without another

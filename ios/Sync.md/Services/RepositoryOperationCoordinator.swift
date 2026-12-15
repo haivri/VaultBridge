@@ -161,6 +161,10 @@ final class SerializedGitRepository: GitRepositoryProtocol, @unchecked Sendable 
         try await run { try await $0.mergeBranch(name: name, authorName: authorName, authorEmail: authorEmail) }
     }
 
+    func mergeBranchAsking(name: String, authorName: String, authorEmail: String) async throws -> MergeResult {
+        try await run { try await $0.mergeBranchAsking(name: name, authorName: authorName, authorEmail: authorEmail) }
+    }
+
     func pushCurrentBranch(pat: String) async throws {
         try await run { try await $0.pushCurrentBranch(pat: pat) }
     }
@@ -324,6 +328,11 @@ final class SerializedGitRepository: GitRepositoryProtocol, @unchecked Sendable 
 
     func restoreFile(path: String, from commit: String) async throws {
         try await run { try await $0.restoreFile(path: path, from: commit) }
+    }
+
+    func keptBothRecords() async throws -> [KeptBothRecord] { try await run { try await $0.keptBothRecords() } }
+    func settleKeptBoth(id: UUID, choice: KeptBothChoice) async throws {
+        try await run { try await $0.settleKeptBoth(id: id, choice: choice) }
     }
 
     func reviewSafetyChanges(approve: Bool, review: SyncSafetyReview) async throws {

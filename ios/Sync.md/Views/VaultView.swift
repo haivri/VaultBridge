@@ -9,6 +9,7 @@ struct VaultView: View {
 
     @State private var showSettings = false
     @State private var showReview = false
+    @State private var showKeptBoth = false
     @State private var showProof = false
     @State private var showSafetyReview = false
     @State private var showRecovery = false
@@ -90,6 +91,8 @@ struct VaultView: View {
         .sheet(isPresented: $showRecovery) { NavigationStack { FileRecoveryView(repoID: repoID) } }
         .sheet(isPresented: $showSafetyReview) { NavigationStack { SafetyReviewView(repoID: repoID) } }
         .sheet(isPresented: $showReview) { NavigationStack { ConflictCardView(repoID: repoID) } }
+        .sheet(isPresented: $showKeptBoth) { NavigationStack { KeptBothView(repoID: repoID) } }
+        .task { await state.refreshKeptBoth(repoID: repoID) }
         .sheet(isPresented: $showSettings) { VaultBridgeRepoSettingsView(repoID: repoID) }
         .navigationDestination(for: DiffDestination.self) { dest in
             FileDiffView(repoID: dest.repoID, path: dest.path)
@@ -202,6 +205,9 @@ struct VaultView: View {
                 }
                 if let shelteredEdits {
                     shelteredEditsCard(shelteredEdits)
+                }
+                if !keptBoth.isEmpty {
+                    keptBothCard
                 }
                 syncCard
                 if !statusEntries.isEmpty {
@@ -383,6 +389,43 @@ struct VaultView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isBusy)
+            }
+            .padding(16)
+        }
+    }
+
+    // MARK: - Kept Both
+
+    private var keptBoth: [KeptBothRecord] { state.keptBothByRepo[repoID] ?? [] }
+
+    /// Never blocks anything: a note that both versions were kept, with a
+    /// way to look and a way to wave it off.
+    private var keptBothCard: some View {
+        BCard(padding: 0) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "square.on.square")
+                    .foregroundStyle(Color.brutalAccent)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(KeptBothNaming.headline(keptBoth))
+                        .font(.subheadline.weight(.semibold))
+                        .accessibilityIdentifier("vault.keptBoth")
+                    Text("Both devices changed the same thing, so both were kept. Nothing was lost.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.brutalTextMid)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 16) {
+                        Button("Review") { showKeptBoth = true }
+                            .accessibilityIdentifier("vault.keptBoth.review")
+                        Button("Dismiss") {
+                            Task { await state.settleKeptBoth(repoID: repoID, id: nil, choice: .keepBoth) }
+                        }
+                        .accessibilityIdentifier("vault.keptBoth.dismiss")
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .buttonStyle(.borderless)
+                }
+                Spacer(minLength: 0)
             }
             .padding(16)
         }

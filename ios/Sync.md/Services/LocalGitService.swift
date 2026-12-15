@@ -2133,6 +2133,17 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
     }
 
     func mergeBranch(name: String, authorName: String, authorEmail: String) async throws -> MergeResult {
+        try await merge(name: name, authorName: authorName, authorEmail: authorEmail, keepsBoth: true)
+    }
+
+    func mergeBranchAsking(name: String, authorName: String, authorEmail: String) async throws -> MergeResult {
+        try await merge(name: name, authorName: authorName, authorEmail: authorEmail, keepsBoth: false)
+    }
+
+    /// `keepsBoth` is how a sync combines: a true clash keeps both versions
+    /// and says so afterwards. Without it (a branch merged by hand in Git
+    /// Tools) a true clash stops for the review screen instead.
+    private func merge(name: String, authorName: String, authorEmail: String, keepsBoth: Bool) async throws -> MergeResult {
         let repoPath = self.localURL.path
         let branchName = name.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -2250,6 +2261,9 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             defer { if let remoteRecovery { git_reference_free(remoteRecovery) } }
             try git2Check(git_reference_create(&remoteRecovery, repo, recoveryName + "-incoming", sourceOid, 0, "Incoming history"), context: "Protect incoming history")
 
+            var theirs = sourceOid.pointee
+            try Self.setAsideDownloadedAttachments(repo: repo, ours: headOid, theirs: &theirs)
+
             // libgit2 applies non-conflicting entries AND persists merge state.
             // The previous in-memory index shortcut returned on conflicts before
             // checkout, making incoming notes look deleted on the next save.
@@ -2265,12 +2279,17 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             var index: OpaquePointer?
             defer { if let index { git_index_free(index) } }
             try git2Check(git_repository_index(&index, repo), context: "Read merged index")
+            var keptBoth: [KeptBothRecord] = []
             if git_index_has_conflicts(index) != 0 {
                 // Git stops on anything that touches neighbouring lines. Most
                 // of those fit together without a person; only a real clash
                 // of wording is left for the review screen.
                 let serverIsNewer = git_commit_time(sourceCommit) >= git_commit_time(headCommit)
-                try Self.combineAutomatically(repo: repo, index: index, serverIsNewer: serverIsNewer)
+                var theirOid = sourceOid.pointee
+                keptBoth = try Self.combineAutomatically(
+                    repo: repo, index: index, serverIsNewer: serverIsNewer, keepsBoth: keepsBoth,
+                    phoneCommit: oidToHex(headOid), otherCommit: oidToHex(&theirOid)
+                )
                 try git2Check(git_index_write(index), context: "Save combined files")
             }
             if git_index_has_conflicts(index) != 0 { throw LocalGitError.mergeConflictsDetected }
@@ -2310,11 +2329,17 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
 
             try Self.recordReceivedFiles(repo: repo, before: headOid, after: &mergeCommitOid)
             try git2Check(git_repository_state_cleanup(repo), context: "Cleanup merge state")
+            if !keptBoth.isEmpty {
+                // Counts only: never a path or any note text.
+                DebugLogger.shared.info("vaultbridge", "Kept both versions instead of asking", detail: "files=\(keptBoth.count)")
+                try Self.writeKeptBoth(try Self.readKeptBoth(repo: repo) + keptBoth, repo: repo)
+            }
 
             return MergeResult(
                 kind: .mergeCommitted,
                 sourceBranch: branchName,
-                newCommitSHA: oidToHex(&mergeCommitOid)
+                newCommitSHA: oidToHex(&mergeCommitOid),
+                keptBoth: keptBoth.count
             )
         }.value
     }
@@ -3045,11 +3070,21 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
 
     private static let conflictBlobByteCap = 2 * 1024 * 1024
 
-    /// Applies the documented no-question combine rules to each conflicted
-    /// file. A file that still needs a choice keeps its conflict in the index
-    /// but shows this iPhone's text on disk, never Git's conflict markers.
-    private static func combineAutomatically(repo: OpaquePointer?, index: OpaquePointer?, serverIsNewer: Bool) throws {
-        struct Pending { let path: String; let ancestor: ConflictFileSide?; let ours: ConflictFileSide?; let theirs: ConflictFileSide? }
+    /// Applies the documented combine rules to each conflicted file, without
+    /// a question: what rule B can settle is settled, and a true clash keeps
+    /// both versions (rule C). Only a file renamed two different ways is
+    /// left for a person. Git's conflict markers are never left in a file.
+    /// Returns what was kept both ways, for the note shown afterwards.
+    private static func combineAutomatically(
+        repo: OpaquePointer?,
+        index: OpaquePointer?,
+        serverIsNewer: Bool,
+        keepsBoth: Bool,
+        phoneCommit: String,
+        otherCommit: String
+    ) throws -> [KeptBothRecord] {
+        struct Side { let id: git_oid; let mode: UInt32 }
+        struct Pending { let path: String; let ancestor: Side?; let ours: Side?; let theirs: Side? }
         var pending: [Pending] = []
         var iterator: OpaquePointer?
         try git2Check(git_index_conflict_iterator_new(&iterator, index), context: "Read files to combine")
@@ -3061,49 +3096,254 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             if code == GIT_ITEROVER.rawValue { break }
             if code != 0 { git_index_conflict_iterator_free(iterator); try git2Check(code, context: "Read files to combine") }
             let regular: (UnsafePointer<git_index_entry>?) -> Bool = { $0 == nil || $0!.pointee.mode == 0o100644 }
-            guard let ours, let theirs, regular(ancestor), regular(ours), regular(theirs),
-                  String(cString: ours.pointee.path) == String(cString: theirs.pointee.path),
-                  ancestor == nil || String(cString: ancestor!.pointee.path) == String(cString: ours.pointee.path) else { continue }
-            pending.append(Pending(
-                path: String(cString: ours.pointee.path),
-                ancestor: try readConflictSide(repo: repo, entry: ancestor),
-                ours: try readConflictSide(repo: repo, entry: ours),
-                theirs: try readConflictSide(repo: repo, entry: theirs)
-            ))
+            let present = [ancestor, ours, theirs].compactMap { $0 }
+            let paths = Set(present.map { String(cString: $0.pointee.path) })
+            // Both devices have it, or one edited what the other deleted.
+            // Anything else here is a file renamed two ways: left to a person.
+            guard regular(ancestor), regular(ours), regular(theirs), paths.count == 1, let path = paths.first,
+                  (ours != nil && theirs != nil) || (ancestor != nil && (ours != nil || theirs != nil)) else { continue }
+            let side: (UnsafePointer<git_index_entry>?) -> Side? = { $0.map { Side(id: $0.pointee.id, mode: $0.pointee.mode) } }
+            pending.append(Pending(path: path, ancestor: side(ancestor), ours: side(ours), theirs: side(theirs)))
         }
         // Finish reading before changing the index the iterator walks.
         git_index_conflict_iterator_free(iterator)
 
-        for item in pending {
-            guard let ours = item.ours, let theirs = item.theirs,
-                  !ours.isBinary, !theirs.isBinary, item.ancestor?.isBinary != true,
-                  let phone = ours.content, let server = theirs.content,
-                  item.ancestor == nil || item.ancestor?.content != nil else { continue }
-            let file = try guardedFile(item.path, repo: repo)
-            let lower = item.path.lowercased()
-            var combined: Data?
-            if lower.hasSuffix(".md") {
-                if let phoneText = String(data: phone, encoding: .utf8), let serverText = String(data: server, encoding: .utf8) {
-                    let baseText = item.ancestor?.content.flatMap { String(data: $0, encoding: .utf8) }
-                    if item.ancestor == nil || baseText != nil {
-                        combined = AutomaticCombine.note(base: baseText, phone: phoneText, server: serverText).map { Data($0.utf8) }
-                    }
-                }
-            } else if lower.hasPrefix(".obsidian/"), lower.hasSuffix(".json") {
-                combined = AutomaticCombine.settings(base: item.ancestor?.content, phone: phone, server: server, serverIsNewer: serverIsNewer)
-            }
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            guard let combined else {
-                try phone.write(to: file, options: .atomic)
-                continue
-            }
-            try combined.write(to: file, options: .atomic)
-            try item.path.withCString { cPath in
-                let removeCode = git_index_conflict_remove(index, cPath)
-                if removeCode != 0 && removeCode != GIT_ENOTFOUND.rawValue { try git2Check(removeCode, context: "Record combined file") }
-                try git2Check(git_index_add_bypath(index, cPath), context: "Save combined file")
+        /// Small text only; nil for anything that should not be read as text.
+        func text(_ side: Side?) throws -> String? {
+            guard let side else { return nil }
+            var oid = side.id
+            var blob: OpaquePointer?; defer { if let blob { git_blob_free(blob) } }
+            try git2Check(git_blob_lookup(&blob, repo, &oid), context: "Read a version to combine")
+            let size = Int(clamping: git_blob_rawsize(blob))
+            guard git_blob_is_binary(blob) != 1, size <= conflictBlobByteCap else { return nil }
+            guard size > 0, let raw = git_blob_rawcontent(blob) else { return "" }
+            return String(data: Data(bytes: raw, count: size), encoding: .utf8)
+        }
+        func bytes(_ side: Side) throws -> Data {
+            var oid = side.id
+            return try blobBytes(repo: repo, identifier: oidToHex(&oid))
+        }
+        func clearConflict(_ path: String) throws {
+            try path.withCString { cPath in
+                let code = git_index_conflict_remove(index, cPath)
+                if code != 0 && code != GIT_ENOTFOUND.rawValue { try git2Check(code, context: "Record combined file") }
             }
         }
+        /// Records a saved version at a path without reading the working
+        /// file, so a downloaded attachment is never copied into Git.
+        func record(_ side: Side, at path: String) throws {
+            try path.withCString { cPath in
+                var entry = git_index_entry()
+                entry.mode = side.mode
+                entry.id = side.id
+                entry.path = cPath
+                try git2Check(git_index_add(index, &entry), context: "Save combined file")
+            }
+        }
+        func write(_ data: Data, to path: String) throws {
+            let file = try guardedFile(path, repo: repo)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file, options: .atomic)
+        }
+        func isTaken(_ path: String) -> Bool {
+            if let file = try? guardedFile(path, repo: repo), FileManager.default.fileExists(atPath: file.path) { return true }
+            return path.withCString { git_index_get_bypath(index, $0, 0) != nil }
+        }
+
+        var kept: [KeptBothRecord] = []
+        for item in pending {
+            let lower = item.path.lowercased()
+
+            // One device deleted it, the other edited it: the edit stays.
+            guard let ours = item.ours, let theirs = item.theirs else {
+                guard keepsBoth else { continue }
+                guard let survivor = item.ours ?? item.theirs else { continue }
+                if item.ours == nil { try write(try bytes(survivor), to: item.path) }
+                try clearConflict(item.path)
+                try record(survivor, at: item.path)
+                kept.append(KeptBothRecord(
+                    path: item.path, kind: .editedOverDelete, deletedHere: item.ours == nil,
+                    phoneCommit: phoneCommit, otherCommit: otherCommit
+                ))
+                continue
+            }
+
+            if lower.hasSuffix(".md"), let phoneText = try text(ours), let serverText = try text(theirs) {
+                let baseText = try text(item.ancestor)
+                if item.ancestor == nil || baseText != nil {
+                    guard keepsBoth || AutomaticCombine.note(base: baseText, phone: phoneText, server: serverText) != nil else {
+                        // Waiting for a choice: this iPhone's text, no markers.
+                        try write(Data(phoneText.utf8), to: item.path)
+                        continue
+                    }
+                    let combined = AutomaticCombine.noteKeepingBoth(base: baseText, phone: phoneText, server: serverText)
+                    let data = Data(combined.text.utf8)
+                    try write(data, to: item.path)
+                    try clearConflict(item.path)
+                    try item.path.withCString { try git2Check(git_index_add_bypath(index, $0), context: "Save combined file") }
+                    if combined.keptBoth > 0 {
+                        kept.append(KeptBothRecord(
+                            path: item.path, kind: item.ancestor == nil ? .created : .lines, passages: combined.keptBoth,
+                            phoneCommit: phoneCommit, otherCommit: otherCommit,
+                            combined: try workingHashID(item.path, repo: repo)
+                        ))
+                    }
+                    continue
+                }
+            }
+            if lower.hasPrefix(".obsidian/"), lower.hasSuffix(".json"),
+               let settings = AutomaticCombine.settings(
+                   base: try item.ancestor.map(bytes), phone: try bytes(ours), server: try bytes(theirs), serverIsNewer: serverIsNewer
+               ) {
+                try write(settings, to: item.path)
+                try clearConflict(item.path)
+                try item.path.withCString { try git2Check(git_index_add_bypath(index, $0), context: "Save combined file") }
+                continue
+            }
+
+            guard keepsBoth else {
+                if let phoneText = try text(ours) { try write(Data(phoneText.utf8), to: item.path) }
+                continue
+            }
+            // Nothing can combine these. This iPhone's version stays where
+            // it is; the other device's is saved beside it. For an
+            // attachment both are its small saved pointers here, and the
+            // real files are put back by the attachment step that follows.
+            let otherPath = KeptBothNaming.otherDevicePath(for: item.path, taken: isTaken)
+            try write(try bytes(ours), to: item.path)
+            try write(try bytes(theirs), to: otherPath)
+            try clearConflict(item.path)
+            try record(ours, at: item.path)
+            try record(theirs, at: otherPath)
+            kept.append(KeptBothRecord(
+                path: item.path, kind: .file, otherPath: otherPath,
+                phoneCommit: phoneCommit, otherCommit: otherCommit
+            ))
+        }
+        return kept
+    }
+
+    /// A downloaded attachment never matches its small saved pointer, so Git
+    /// would refuse to combine when the other device changed that same
+    /// attachment. Each such file is checked byte for byte against its
+    /// pointer, kept in the attachment cache, and stood down to its pointer
+    /// for the combine. The attachment step that follows every sync puts the
+    /// real file back. Anything that does not match exactly is left alone.
+    private static func setAsideDownloadedAttachments(
+        repo: OpaquePointer?,
+        ours: UnsafePointer<git_oid>,
+        theirs: UnsafePointer<git_oid>
+    ) throws {
+        guard let workdir = git_repository_workdir(repo) else { return }
+        let root = URL(fileURLWithPath: String(cString: workdir))
+        var base = git_oid()
+        let hasBase = git_merge_base(&base, repo, ours, theirs) == 0
+        // Only what the other device changed can be touched by the combine.
+        let incoming = try hasBase
+            ? changedPathsBetween(repo: repo, oldOID: &base, newOID: theirs)
+            : changedPathsBetween(repo: repo, oldOID: ours, newOID: theirs)
+        guard !incoming.isEmpty else { return }
+        let tree = try savedTree(repo: repo, commitOID: ours); defer { git_tree_free(tree) }
+        for path in incoming {
+            guard let saved = try blobID(tree: tree, path: path), isAttachmentPointer(saved, repo: repo) else { continue }
+            let pointerBytes = try blobBytes(repo: repo, identifier: saved)
+            guard let pointer = GitLFSPointer(data: pointerBytes) else { continue }
+            let file = try guardedFile(path, repo: repo)
+            guard FileManager.default.fileExists(atPath: file.path),
+                  let onDisk = try? GitLFSPointer.sha256HexAndSize(forFileAt: file),
+                  onDisk.oid == pointer.oid, onDisk.size == pointer.size else { continue }
+            let cached = GitLFSService.objectStorageURL(oid: pointer.oid, repositoryURL: root)
+            if !FileManager.default.fileExists(atPath: cached.path) {
+                try FileManager.default.createDirectory(at: cached.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.copyItem(at: file, to: cached)
+            }
+            try pointerBytes.write(to: file, options: .atomic)
+        }
+    }
+
+    // MARK: - Kept both
+
+    private static func keptBothURL(repo: OpaquePointer?) throws -> URL {
+        try safetyURL(repo: repo).deletingLastPathComponent().appendingPathComponent("combined.json")
+    }
+    private static func readKeptBoth(repo: OpaquePointer?) throws -> [KeptBothRecord] {
+        let url = try keptBothURL(repo: repo)
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        // An unreadable list is only a lost reminder; the notes are untouched.
+        return (try? decoder.decode([KeptBothRecord].self, from: data)) ?? []
+    }
+    private static func writeKeptBoth(_ records: [KeptBothRecord], repo: OpaquePointer?) throws {
+        let url = try keptBothURL(repo: repo)
+        guard !records.isEmpty else { try? FileManager.default.removeItem(at: url); return }
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(records).write(to: url, options: .atomic)
+    }
+
+    func keptBothRecords() async throws -> [KeptBothRecord] {
+        let root = localURL
+        return try await Task.detached {
+            var repo: OpaquePointer?; defer { if let repo { git_repository_free(repo) } }
+            try git2Check(git_repository_open(&repo, root.path), context: "Open repo")
+            return try Self.readKeptBoth(repo: repo)
+        }.value
+    }
+
+    /// Acts on one kept-both note. Keeping both only forgets the reminder.
+    /// Choosing one device's version changes the file only while it is still
+    /// exactly as VaultBridge combined it; a note edited since is left alone.
+    /// Whatever is replaced or removed is first copied to the safety folder.
+    func settleKeptBoth(id: UUID, choice: KeptBothChoice) async throws {
+        let root = localURL
+        try await Task.detached {
+            var repo: OpaquePointer?; defer { if let repo { git_repository_free(repo) } }
+            try git2Check(git_repository_open(&repo, root.path), context: "Open repo")
+            var records = try Self.readKeptBoth(repo: repo)
+            guard let record = records.first(where: { $0.id == id }) else { return }
+            defer { records.removeAll { $0.id == id }; try? Self.writeKeptBoth(records, repo: repo) }
+            guard choice != .keepBoth else { return }
+            guard git_repository_state(repo) == 0 else {
+                throw LocalGitError.repositoryCorrupted("Finish reviewing the current combine first.")
+            }
+            let edited = LocalGitError.repositoryCorrupted("This file has changed since VaultBridge combined it, so it was left as it is. Edit it directly to keep the wording you want.")
+            var touched: [String] = [record.path]
+            let file = try Self.guardedFile(record.path, repo: repo)
+
+            switch record.kind {
+            case .lines, .created:
+                guard let combined = record.combined, try Self.workingHashID(record.path, repo: repo) == combined else { throw edited }
+                let bytes = try Self.recoveryBytes(path: record.path, source: choice == .phone ? record.phoneCommit : record.otherCommit, repo: repo)
+                try Self.backupWorkingFile(record.path, repo: repo)
+                try bytes.write(to: file, options: .atomic)
+            case .editedOverDelete:
+                // The device that deleted it wanted it gone; the other one
+                // wanted the edit, which is what is already there.
+                guard (choice == .phone) == record.deletedHere else { break }
+                let source = record.deletedHere ? record.otherCommit : record.phoneCommit
+                var commit = git_oid(); try git2Check(git_oid_fromstr(&commit, source), context: "Read the kept version")
+                guard let keptID = try Self.blobID(repo: repo, commitOID: &commit, path: record.path),
+                      try Self.workingFile(record.path, matches: keptID, repo: repo) else { throw edited }
+                try Self.backupWorkingFile(record.path, repo: repo)
+                try FileManager.default.removeItem(at: file)
+            case .file:
+                guard let otherPath = record.otherPath else { break }
+                let other = try Self.guardedFile(otherPath, repo: repo)
+                guard FileManager.default.fileExists(atPath: other.path) else { break }
+                touched.append(otherPath)
+                try Self.backupWorkingFile(otherPath, repo: repo)
+                if choice == .phone {
+                    try FileManager.default.removeItem(at: other)
+                } else {
+                    try Self.backupWorkingFile(record.path, repo: repo)
+                    _ = try FileManager.default.replaceItemAt(file, withItemAt: other)
+                }
+            }
+            // The person chose this: it is their own edit now, not a
+            // received file going back or disappearing.
+            var manifest = try Self.readSafety(repo: repo)
+            manifest.incoming.removeAll { touched.contains($0.path) }
+            try Self.writeSafety(manifest, repo: repo)
+        }.value
     }
 
     // MARK: - Diff

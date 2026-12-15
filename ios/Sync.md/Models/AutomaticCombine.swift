@@ -1,9 +1,10 @@
 import Foundation
 
-/// The combine rules VaultBridge may apply without asking (SYNC_RULES.md,
-/// rule B). Every function is pure and returns nil when a person must choose,
-/// so nothing here can discard an edit: both originals stay in Git history and
-/// in the recovery references the caller creates before combining.
+/// The combine rules VaultBridge applies without asking (SYNC_RULES.md, rules
+/// B and C). Every function is pure. The rule B functions return nil on a
+/// true clash; the keeping-both functions then keep both wordings. Nothing
+/// here can discard an edit: both originals also stay in Git history and in
+/// the recovery references the caller creates before combining.
 nonisolated enum AutomaticCombine {
     /// Compare text the way a reader would: line endings and trailing spaces
     /// are not edits.
@@ -121,6 +122,59 @@ nonisolated enum AutomaticCombine {
             lines += merged
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// A note combined without a question, and how many passages had to keep
+    /// both devices' wording to get there.
+    struct Combined: Equatable, Sendable {
+        let text: String
+        let keptBoth: Int
+    }
+
+    /// One clashing passage with nobody to ask: keep both wordings, the
+    /// other device's first. Where the passage has the same number of lines
+    /// on every side, only the lines that really clash are doubled.
+    static func passageKeepingBoth(before: [String], phone: [String], server: [String]) -> [String] {
+        guard !before.isEmpty, before.count == phone.count, before.count == server.count else {
+            return server + phone
+        }
+        var merged: [String] = []
+        for index in before.indices {
+            if let value = line(before: before[index], phone: phone[index], server: server[index]) {
+                merged.append(value)
+            } else {
+                merged += [server[index], phone[index]]
+            }
+        }
+        return merged
+    }
+
+    /// A whole note that never asks (SYNC_RULES.md, rule C). Everything rule
+    /// B can settle is settled the same way; a true clash keeps both
+    /// wordings, the other device's first. `base` is nil when both devices
+    /// created the note.
+    static func noteKeepingBoth(base: String?, phone: String, server: String) -> Combined {
+        if let settled = note(base: base, phone: phone, server: server) { return Combined(text: settled, keptBoth: 0) }
+        let draft = ConflictMergeDraft(phone: phone, server: server, ancestor: base)
+        var lines: [String] = []
+        var keptBoth = 0
+        for block in draft.blocks {
+            if block.shared { lines += block.phone; continue }
+            let before = block.ancestor ?? []
+            if base != nil, let merged = passage(before: before, phone: block.phone, server: block.server) {
+                lines += merged
+                continue
+            }
+            if block.phone.isEmpty || block.server.isEmpty {
+                // Only one device has text here; nothing is doubled.
+                lines += block.server + block.phone
+                if base != nil { keptBoth += 1 }
+                continue
+            }
+            lines += passageKeepingBoth(before: before, phone: block.phone, server: block.server)
+            keptBoth += 1
+        }
+        return Combined(text: lines.joined(separator: "\n"), keptBoth: max(keptBoth, 1))
     }
 
     /// Obsidian settings: combine key by key. Two different values for the

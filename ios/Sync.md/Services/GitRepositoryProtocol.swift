@@ -24,6 +24,9 @@ protocol GitRepositoryProtocol: Sendable {
     func switchBranch(name: String) async throws
     func deleteBranch(name: String) async throws
     func mergeBranch(name: String, authorName: String, authorEmail: String) async throws -> MergeResult
+    /// A branch merged by hand: a true clash stops for a choice instead of
+    /// keeping both versions.
+    func mergeBranchAsking(name: String, authorName: String, authorEmail: String) async throws -> MergeResult
     func pushCurrentBranch(pat: String) async throws
     /// Verifies every LFS pointer in the current index and uploads any backing
     /// objects the server is missing. Does not create or push a Git commit.
@@ -82,6 +85,8 @@ protocol GitRepositoryProtocol: Sendable {
     func recoveryPreview(path: String, commit: String) async throws -> NoteRecoveryPreview
     func restoreSelection(preview: NoteRecoveryPreview, selected: Set<Int>) async throws
     func restoreFile(path: String, from commit: String) async throws
+    func keptBothRecords() async throws -> [KeptBothRecord]
+    func settleKeptBoth(id: UUID, choice: KeptBothChoice) async throws
     func reviewSafetyChanges(approve: Bool, review: SyncSafetyReview) async throws
     func verifySync(pat: String) async throws -> LocalRepoInfo
     /// Like `verifySync`, for a run that has just fetched or pushed: checks
@@ -100,6 +105,11 @@ extension GitRepositoryProtocol {
     func recoveryPreview(path: String, commit: String) async throws -> NoteRecoveryPreview { throw LocalGitError.repositoryCorrupted("Note preview unavailable") }
     func restoreSelection(preview: NoteRecoveryPreview, selected: Set<Int>) async throws { throw LocalGitError.repositoryCorrupted("Selective recovery unavailable") }
     func restoreFile(path: String, from commit: String) async throws { throw LocalGitError.repositoryCorrupted("File recovery is unavailable for this repository.") }
+    func mergeBranchAsking(name: String, authorName: String, authorEmail: String) async throws -> MergeResult {
+        try await mergeBranch(name: name, authorName: authorName, authorEmail: authorEmail)
+    }
+    func keptBothRecords() async throws -> [KeptBothRecord] { [] }
+    func settleKeptBoth(id: UUID, choice: KeptBothChoice) async throws {}
     func reviewSafetyChanges(approve: Bool, review: SyncSafetyReview) async throws { throw LocalGitError.repositoryCorrupted("Recovery is unavailable for this repository.") }
     func verifySync(pat: String) async throws -> LocalRepoInfo { try await repoInfo() }
     func confirmSync(pat: String, reusing known: LocalRepoInfo?) async throws -> LocalRepoInfo {

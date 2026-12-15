@@ -146,6 +146,11 @@ struct VaultBridgeDashboardView: View {
                     Text(repo.autoSyncEnabled ? "Automatic sync enabled" : "Manual sync")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if let kept = state.keptBothByRepo[repo.id], !kept.isEmpty {
+                        Text(KeptBothNaming.headline(kept))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.tint)
+                    }
                 }
                 Spacer()
                 Menu {
