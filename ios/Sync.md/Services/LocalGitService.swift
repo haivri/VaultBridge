@@ -3263,17 +3263,22 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
 
     // MARK: - Kept both
 
-    private static func keptBothURL(repo: OpaquePointer?) throws -> URL {
-        try safetyURL(repo: repo).deletingLastPathComponent().appendingPathComponent("combined.json")
+    // These run on the background task that holds the repository, so they
+    // are not tied to the main actor.
+    private nonisolated static func keptBothURL(repo: OpaquePointer?) throws -> URL {
+        guard let directory = git_repository_path(repo) else { throw LocalGitError.notCloned }
+        let folder = URL(fileURLWithPath: String(cString: directory)).appendingPathComponent("vaultbridge-safety")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent("combined.json")
     }
-    private static func readKeptBoth(repo: OpaquePointer?) throws -> [KeptBothRecord] {
+    private nonisolated static func readKeptBoth(repo: OpaquePointer?) throws -> [KeptBothRecord] {
         let url = try keptBothURL(repo: repo)
         guard let data = try? Data(contentsOf: url) else { return [] }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         // An unreadable list is only a lost reminder; the notes are untouched.
         return (try? decoder.decode([KeptBothRecord].self, from: data)) ?? []
     }
-    private static func writeKeptBoth(_ records: [KeptBothRecord], repo: OpaquePointer?) throws {
+    private nonisolated static func writeKeptBoth(_ records: [KeptBothRecord], repo: OpaquePointer?) throws {
         let url = try keptBothURL(repo: repo)
         guard !records.isEmpty else { try? FileManager.default.removeItem(at: url); return }
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601

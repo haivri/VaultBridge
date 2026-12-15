@@ -959,18 +959,20 @@ extension AppState {
     func clearStaleIndexLock(repoID: UUID, olderThan age: TimeInterval = 120) async -> Bool {
         guard repo(id: repoID)?.isCloned == true, let serialized = try? serializedRepository(repoID: repoID) else { return false }
         let lockURL = vaultURL(for: repoID).appendingPathComponent(".git/index.lock")
-        let removed: Bool? = try? await serialized.withLease { _ in
+        let outcome: (cleared: Bool, age: Int?)? = try? await serialized.withLease { _ in
             guard let modified = (try? FileManager.default.attributesOfItem(atPath: lockURL.path))?[.modificationDate] as? Date else {
                 // Already gone: the retry can go ahead.
-                return !FileManager.default.fileExists(atPath: lockURL.path)
+                return (!FileManager.default.fileExists(atPath: lockURL.path), nil)
             }
             let seconds = Date().timeIntervalSince(modified)
-            guard seconds >= age else { return false }
+            guard seconds >= age else { return (false, nil) }
             try FileManager.default.removeItem(at: lockURL)
-            DebugLogger.shared.warning("vaultbridge", "Removed a leftover Git lock", detail: "age=\(Int(seconds))s")
-            return true
+            return (true, Int(seconds))
         }
-        return removed ?? false
+        if let seconds = outcome?.age {
+            DebugLogger.shared.warning("vaultbridge", "Removed a leftover Git lock", detail: "age=\(seconds)s")
+        }
+        return outcome?.cleared ?? false
     }
 
     /// The last step of a sync run: attachments and state, without another
