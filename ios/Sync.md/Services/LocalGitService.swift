@@ -928,7 +928,7 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
                     branch: branch,
                     localCommitSHA: localCommitSHA,
                     remoteCommitSHA: "",
-                    hasLocalChanges: try Self.hasUncommittedChanges(repo: repo),
+                    hasLocalChanges: false,
                     aheadBy: 0,
                     behindBy: 0
                 )
@@ -937,9 +937,22 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
 
             let remoteOidPtr = git_reference_target(remoteRef)!
             let remoteCommitSHA = oidToHex(remoteOidPtr)
-            let hasLocalChanges = try Self.hasUncommittedChanges(repo: repo)
 
-            if git_oid_equal(localOidPtr, remoteOidPtr) != 0 {
+            var ahead: Int = 0
+            var behind: Int = 0
+            if git_oid_equal(localOidPtr, remoteOidPtr) == 0 {
+                try git2Check(
+                    git_graph_ahead_behind(&ahead, &behind, repo, localOidPtr, remoteOidPtr),
+                    context: "Compute ahead/behind"
+                )
+            }
+            // Unsaved edits only decide anything when the server has work to
+            // bring in. With nothing to receive, the working tree is not
+            // touched, so it is not walked either; `hasLocalChanges` is then
+            // reported as false rather than measured.
+            let hasLocalChanges = behind > 0 ? try Self.hasUncommittedChanges(repo: repo) : false
+
+            if ahead == 0 && behind == 0 {
                 return PullPlan(
                     action: .upToDate,
                     branch: branch,
@@ -950,13 +963,6 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
                     behindBy: 0
                 )
             }
-
-            var ahead: Int = 0
-            var behind: Int = 0
-            try git2Check(
-                git_graph_ahead_behind(&ahead, &behind, repo, localOidPtr, remoteOidPtr),
-                context: "Compute ahead/behind"
-            )
 
             let action = Self.classifyPullAction(
                 ahead: ahead,
@@ -1065,10 +1071,7 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
 
             Self.setPrecomposeUnicode(repo: repo)
 
-            if try Self.hasUncommittedChanges(repo: repo) {
-                throw LocalGitError.pullBlockedByLocalChanges
-            }
-
+            // The working tree is checked once, immediately before checkout.
             if refetch {
                 try Self.fetchOrigin(repo: repo, pat: pat)
             }
@@ -2138,10 +2141,8 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             defer { if let repo { git_repository_free(repo) } }
             try git2Check(git_repository_open(&repo, repoPath), context: "Open repo")
 
-            if try Self.hasUncommittedChanges(repo: repo) {
-                throw LocalGitError.mergeBlockedByLocalChanges
-            }
-
+            // The working tree is checked once, immediately before each path
+            // below changes files. An earlier look would only be older.
             var headRef: OpaquePointer?
             defer { if let headRef { git_reference_free(headRef) } }
             try git2Check(git_repository_head(&headRef, repo), context: "Read HEAD")
@@ -2238,6 +2239,8 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
                 throw LocalGitError.libgit2("The histories cannot be combined safely.")
             }
 
+            if try Self.hasUncommittedChanges(repo: repo) { throw LocalGitError.mergeBlockedByLocalChanges }
+
             // Keep both parents reachable even if another operation later aborts.
             var protectedRef: OpaquePointer?
             defer { if let protectedRef { git_reference_free(protectedRef) } }
@@ -2256,7 +2259,6 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             var checkout = git_checkout_options()
             git_checkout_options_init(&checkout, UInt32(GIT_CHECKOUT_OPTIONS_VERSION))
             checkout.checkout_strategy = GIT_CHECKOUT_SAFE.rawValue | GIT_CHECKOUT_ALLOW_CONFLICTS.rawValue
-            if try Self.hasUncommittedChanges(repo: repo) { throw LocalGitError.mergeBlockedByLocalChanges }
             try theirHeads.withUnsafeMutableBufferPointer { buffer in
                 try git2Check(git_merge(repo, buffer.baseAddress, 1, &mergeOptions, &checkout), context: "Safely combine files")
             }
@@ -2922,7 +2924,9 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             defer { if let repo { git_repository_free(repo) } }
             try git2Check(git_repository_open(&repo, repoPath), context: "Open repo")
 
-            try Self.guardSuspiciousChanges(repo: repo)
+            // A commit saves what is staged, so that is what is checked.
+            // Unstaged edits are checked when something stages them.
+            try Self.guardSuspiciousChanges(repo: repo, scope: .staged)
 
             var index: OpaquePointer?
             defer { if let index { git_index_free(index) } }
@@ -3227,23 +3231,61 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             defer { if let index { git_index_free(index) } }
             try git2Check(git_repository_index(&index, repo), context: "Get index")
 
-            try Self.addAllAndUpdateAllIgnoringEviction(repo: repo, index: index)
-
-            try GitLFSService.cleanAndStageLFSFiles(
-                repo: repo,
-                index: index,
-                autoTrackingPolicy: lfsAutoTrack ? .default : .disabled
-            )
+            try Self.stageWholeTree(repo: repo, index: index, lfsAutoTrack: lfsAutoTrack)
 
             try git2Check(git_index_write(index), context: "Write index")
         }.value
     }
 
+    /// Stages every change in the vault. Attachments go straight to their
+    /// pointers; everything else goes through libgit2's own passes.
+    private static func stageWholeTree(repo: OpaquePointer?, index: OpaquePointer?, lfsAutoTrack: Bool) throws {
+        let policy: GitLFSAutoTrackingPolicy = lfsAutoTrack ? .default : .disabled
+        let left = try addAllAndUpdateAllIgnoringEviction(repo: repo, index: index, autoTrackingPolicy: policy)
+        var staged = try GitLFSService.cleanAndStageLFSFiles(repo: repo, index: index, autoTrackingPolicy: policy)
+        try stageLeftForAttachmentStep(left, alreadyStaged: &staged, repo: repo, index: index, autoTrackingPolicy: policy)
+    }
+
+    /// Finishes the files the ordinary step left for the attachment step.
+    /// Any the attachment step did not take after all is staged the ordinary
+    /// way, so skipping the first copy can never leave a file unsaved.
+    private static func stageLeftForAttachmentStep(
+        _ left: [String],
+        alreadyStaged staged: inout Set<String>,
+        repo: OpaquePointer?,
+        index: OpaquePointer?,
+        autoTrackingPolicy: GitLFSAutoTrackingPolicy
+    ) throws {
+        let missed = left.filter { !staged.contains(GitLFSService.StagingFilter.key($0)) }
+        guard !missed.isEmpty else { return }
+        staged.formUnion(try GitLFSService.cleanAndStageLFSFiles(
+            repo: repo,
+            index: index,
+            candidatePaths: missed,
+            autoTrackingPolicy: autoTrackingPolicy
+        ))
+        for path in missed where !staged.contains(GitLFSService.StagingFilter.key(path)) {
+            let code = path.withCString { git_index_add_bypath(index, $0) }
+            if code != GIT_ENOTFOUND.rawValue {
+                try git2Check(code, context: "Stage changed path")
+            }
+        }
+    }
+
     /// `git add -A` through libgit2's own passes, minus iCloud eviction noise:
     /// placeholders are never added and evicted originals are never removed.
-    private static func addAllAndUpdateAllIgnoringEviction(repo: OpaquePointer?, index: OpaquePointer?) throws {
+    /// Returns the files left for the attachment step.
+    private static func addAllAndUpdateAllIgnoringEviction(
+        repo: OpaquePointer?,
+        index: OpaquePointer?,
+        autoTrackingPolicy: GitLFSAutoTrackingPolicy
+    ) throws -> [String] {
         let workdir = git_repository_workdir(repo).map { String(cString: $0) } ?? ""
-        let context = EvictionCallbackContext(workdirURL: URL(fileURLWithPath: workdir, isDirectory: true))
+        let workdirURL = URL(fileURLWithPath: workdir, isDirectory: true)
+        let context = EvictionCallbackContext(
+            workdirURL: workdirURL,
+            attachments: GitLFSService.StagingFilter(repositoryURL: workdirURL, autoTrackingPolicy: autoTrackingPolicy)
+        )
         let payload = Unmanaged.passRetained(context).toOpaque()
         defer { Unmanaged<EvictionCallbackContext>.fromOpaque(payload).release() }
 
@@ -3257,6 +3299,7 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             git_index_update_all(index, nil, skipICloudEvictionCallback, payload),
             context: "Stage tracked deletions/modifications"
         )
+        return Array(Set(context.leftForAttachmentStep))
     }
 
     func rebuildIndexFromWorkingTree(lfsAutoTrack: Bool) async throws {
@@ -3302,13 +3345,7 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             // and edits of tracked files, by raw path bytes); add_all walks
             // the disk for untracked files, honoring .gitignore. Evicted
             // iCloud files stay as committed.
-            try Self.addAllAndUpdateAllIgnoringEviction(repo: repo, index: index)
-
-            try GitLFSService.cleanAndStageLFSFiles(
-                repo: repo,
-                index: index,
-                autoTrackingPolicy: lfsAutoTrack ? .default : .disabled
-            )
+            try Self.stageWholeTree(repo: repo, index: index, lfsAutoTrack: lfsAutoTrack)
 
             try git2Check(git_index_write(index), context: "Write rebuilt index")
         }.value
@@ -3324,7 +3361,10 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             defer { if let repo { git_repository_free(repo) } }
             try git2Check(git_repository_open(&repo, repoPath), context: "Open repo")
 
-            try Self.guardSuspiciousChanges(repo: repo)
+            // These entries are what is about to be staged, so they are what
+            // is checked; each file is still read as it is now. The commit
+            // then checks what actually landed in the index.
+            try Self.guardSuspiciousChanges(repo: repo, scope: .snapshot(entries))
 
             var index: OpaquePointer?
             defer { if let index { git_index_free(index) } }
@@ -3333,8 +3373,22 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             let workdirURL = git_repository_workdir(repo).map {
                 URL(fileURLWithPath: String(cString: $0), isDirectory: true)
             }
+            let policy: GitLFSAutoTrackingPolicy = lfsAutoTrack ? .default : .disabled
+            let attachments = workdirURL.map { GitLFSService.StagingFilter(repositoryURL: $0, autoTrackingPolicy: policy) }
+            var left: [String] = []
             for entry in entries {
                 if ICloudEviction.isPlaceholder(path: entry.path) { continue }
+                if attachments?.isAttachment(path: entry.stagingPath) == true {
+                    // Stored as a pointer below, never as a second full copy.
+                    left.append(entry.stagingPath)
+                    for raw in Self.rawIndexPaths(matching: entry.path, index: index) where !Self.sameBytes(raw, entry.stagingPath) {
+                        _ = raw.withCString { git_index_remove_bypath(index, $0) }
+                    }
+                    if let oldPath = entry.oldPath, oldPath != entry.path {
+                        try Self.removeIndexEntry(path: oldPath, index: index)
+                    }
+                    continue
+                }
                 try entry.stagingPath.withCString { cPath in
                     let addCode = git_index_add_bypath(index, cPath)
                     if addCode == GIT_ENOTFOUND.rawValue {
@@ -3360,7 +3414,7 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
                 }
             }
 
-            try GitLFSService.cleanAndStageLFSFiles(
+            var staged = try GitLFSService.cleanAndStageLFSFiles(
                 repo: repo,
                 index: index,
                 // `path` is NFC-normalized for display.  AutoNoteMover and
@@ -3370,8 +3424,9 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
                 // file, leaves a regular blob/deleted twin in the index, and
                 // every subsequent save reports the move again.
                 candidatePaths: Array(Set(entries.flatMap { [$0.path, $0.stagingPath] })),
-                autoTrackingPolicy: lfsAutoTrack ? .default : .disabled
+                autoTrackingPolicy: policy
             )
+            try Self.stageLeftForAttachmentStep(left, alreadyStaged: &staged, repo: repo, index: index, autoTrackingPolicy: policy)
             try git2Check(git_index_write(index), context: "Write index")
             let elapsed = started.duration(to: .now)
             DebugLogger.shared.info("performance", "Checkpoint paths staged", detail: "count=\(entries.count), duration=\(elapsed)")
@@ -3409,16 +3464,30 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             // GIT_ENOTFOUND — fall back to `git_index_remove_bypath` so the
             // removal is recorded in the index. This also closes the TOCTOU
             // window of checking file existence before calling add_bypath.
-            try path.withCString { cPath in
-                let addCode = git_index_add_bypath(index, cPath)
-                if addCode == GIT_ENOTFOUND.rawValue {
-                    // Missing on disk: record the deletion, resolving the index
-                    // entry by canonical path if the bytes differ.
-                    try Self.removeIndexEntry(path: path, index: index)
-                } else {
-                    try git2Check(addCode, context: "Stage \(path)")
-                    for raw in Self.rawIndexPaths(matching: path, index: index) where !Self.sameBytes(raw, path) {
-                        _ = raw.withCString { git_index_remove_bypath(index, $0) }
+            let policy: GitLFSAutoTrackingPolicy = lfsAutoTrack ? .default : .disabled
+            let isAttachment = git_repository_workdir(repo).map {
+                GitLFSService.StagingFilter(
+                    repositoryURL: URL(fileURLWithPath: String(cString: $0), isDirectory: true),
+                    autoTrackingPolicy: policy
+                ).isAttachment(path: path)
+            } ?? false
+            if isAttachment {
+                // Stored as a pointer below, never as a second full copy.
+                for raw in Self.rawIndexPaths(matching: path, index: index) where !Self.sameBytes(raw, path) {
+                    _ = raw.withCString { git_index_remove_bypath(index, $0) }
+                }
+            } else {
+                try path.withCString { cPath in
+                    let addCode = git_index_add_bypath(index, cPath)
+                    if addCode == GIT_ENOTFOUND.rawValue {
+                        // Missing on disk: record the deletion, resolving the index
+                        // entry by canonical path if the bytes differ.
+                        try Self.removeIndexEntry(path: path, index: index)
+                    } else {
+                        try git2Check(addCode, context: "Stage \(path)")
+                        for raw in Self.rawIndexPaths(matching: path, index: index) where !Self.sameBytes(raw, path) {
+                            _ = raw.withCString { git_index_remove_bypath(index, $0) }
+                        }
                     }
                 }
             }
@@ -3430,12 +3499,15 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
                 try Self.removeIndexEntry(path: oldPath, index: index)
             }
 
-            try GitLFSService.cleanAndStageLFSFiles(
+            var staged = try GitLFSService.cleanAndStageLFSFiles(
                 repo: repo,
                 index: index,
                 candidatePaths: [path],
-                autoTrackingPolicy: lfsAutoTrack ? .default : .disabled
+                autoTrackingPolicy: policy
             )
+            if isAttachment {
+                try Self.stageLeftForAttachmentStep([path], alreadyStaged: &staged, repo: repo, index: index, autoTrackingPolicy: policy)
+            }
 
             try git2Check(git_index_write(index), context: "Write index")
         }.value
@@ -4243,6 +4315,9 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             refStringsPtr[0] = refspecCStr
             var refspecs = git_strarray(strings: refStringsPtr, count: 1)
 
+            if let workdir = git_repository_workdir(repo) {
+                SyncWorkCounters.shared.record(.push, repositoryPath: String(cString: workdir))
+            }
             try git2TransportCheck(
                 git_remote_push(pushRemote, &refspecs, &pushOpts),
                 context: "Push to origin",
@@ -4326,27 +4401,34 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
                 candidatePaths: pushedPaths.isEmpty ? nil : pushedPaths
             )
 
-            try await GitLFSService(
+            // One service for the whole push, so its sign-in is reused.
+            let lfsService = GitLFSService(
                 localURL: URL(fileURLWithPath: path, isDirectory: true),
                 credentials: GitRemoteCredentials.fromTransportPayload(pat)
-            ).verifyPushAllowed(changedPaths: pushedPaths, refName: "refs/heads/\(branchName)")
+            )
+            try await lfsService.verifyPushAllowed(changedPaths: pushedPaths, refName: "refs/heads/\(branchName)")
 
             try Self.guardSuspiciousChanges(repo: repo)
 
-            // Verify the complete current LFS snapshot before every branch
-            // push. A server-side hole from an older app build must not remain
-            // invisible just because the affected path did not change today.
+            // Every attachment the vault refers to must be on the server
+            // before the branch moves. The server is asked only about the
+            // ones it has not already confirmed; all of them are asked again
+            // weekly and after an app update, so a hole left by an older
+            // build or a server fault still surfaces.
             let lfsPointers = try GitLFSService.pointersInIndex(
                 repo: repo,
                 index: index,
                 candidatePaths: nil
             )
             if !lfsPointers.isEmpty {
-                let uploaded = try await GitLFSService(
-                    localURL: URL(fileURLWithPath: path, isDirectory: true),
-                    credentials: GitRemoteCredentials.fromTransportPayload(pat)
-                ).uploadObjects(lfsPointers)
-                DebugLogger.shared.info("lfs", "Uploaded Git LFS objects before branch push", detail: "\(uploaded) uploaded, \(lfsPointers.count) referenced")
+                let check = try await lfsService.uploadUnconfirmedObjects(lfsPointers)
+                if check.asked > 0 {
+                    DebugLogger.shared.info(
+                        "lfs",
+                        check.wasFullCheck ? "Checked every attachment with the server before upload" : "Checked new attachments with the server before upload",
+                        detail: "\(check.uploaded) uploaded, \(check.asked) asked, \(check.referenced) referenced"
+                    )
+                }
             }
 
             var pushRemote: OpaquePointer?
@@ -4377,6 +4459,9 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             refStringsPtr[0] = refspecCStr
             var refspecs = git_strarray(strings: refStringsPtr, count: 1)
 
+            if let workdir = git_repository_workdir(repo) {
+                SyncWorkCounters.shared.record(.push, repositoryPath: String(cString: workdir))
+            }
             try git2TransportCheck(
                 git_remote_push(pushRemote, &refspecs, &pushOpts),
                 context: "Push to origin",
@@ -4419,6 +4504,19 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
         try await fetchRemote(pat: pat)
         let session = try await conflictSession()
         guard !session.isActive else { throw LocalGitError.conflictSessionInProgress(session.kind) }
+        return try await repoInfo()
+    }
+
+    /// The last step of a sync run. The run has just fetched or pushed, so
+    /// the phone's view of the server is already current: this confirms
+    /// attachments and state without connecting again. The server is only
+    /// contacted if an attachment still has to be downloaded.
+    func confirmSync(pat: String, reusing known: LocalRepoInfo?) async throws -> LocalRepoInfo {
+        let attachments = try await Self.hydrateLFSIfNeeded(localURL: localURL, pat: pat)
+        let session = try await conflictSession()
+        guard !session.isActive else { throw LocalGitError.conflictSessionInProgress(session.kind) }
+        // Putting an attachment back changes files, so look again then.
+        if let known, attachments.checkedOutCount == 0 { return known }
         return try await repoInfo()
     }
 
@@ -4698,13 +4796,14 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             )
             guard !pointers.isEmpty else { return .empty }
 
-            let uploaded = try await GitLFSService(
+            // An explicit repair trusts no earlier answer: ask about all.
+            let check = try await GitLFSService(
                 localURL: URL(fileURLWithPath: path, isDirectory: true),
                 credentials: GitRemoteCredentials.fromTransportPayload(pat)
-            ).uploadObjects(pointers)
+            ).uploadUnconfirmedObjects(pointers, fullCheck: true)
             return GitLFSBackfillResult(
                 referencedCount: pointers.count,
-                uploadedCount: uploaded
+                uploadedCount: check.uploaded
             )
         }.value
     }
@@ -5066,6 +5165,9 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
     }
 
     private static func fetchOrigin(repo: OpaquePointer?, pat: String) throws {
+        if let workdir = git_repository_workdir(repo) {
+            SyncWorkCounters.shared.record(.fetch, repositoryPath: String(cString: workdir))
+        }
         var remote: OpaquePointer?
         defer { if let remote { git_remote_free(remote) } }
         try git2Check(git_remote_lookup(&remote, repo, "origin"), context: "Lookup remote")
@@ -5099,13 +5201,19 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
         return try !statusEntries(repo: repo).isEmpty
     }
 
+    /// `stagedOnly` compares the last commit with what is staged and never
+    /// walks the working tree: exactly what the next commit would contain.
     private static func statusEntries(
         repo: OpaquePointer?,
-        profile: GitInspectionMetricsBox? = nil
+        profile: GitInspectionMetricsBox? = nil,
+        stagedOnly: Bool = false
     ) throws -> [GitStatusEntry] {
         var statusOpts = git_status_options()
         git_status_options_init(&statusOpts, UInt32(GIT_STATUS_OPTIONS_VERSION))
-        statusOpts.show = GIT_STATUS_SHOW_INDEX_AND_WORKDIR
+        statusOpts.show = stagedOnly ? GIT_STATUS_SHOW_INDEX_ONLY : GIT_STATUS_SHOW_INDEX_AND_WORKDIR
+        if !stagedOnly, let workdir = git_repository_workdir(repo) {
+            SyncWorkCounters.shared.record(.scan, repositoryPath: String(cString: workdir))
+        }
         // Keep status checks fast for large Obsidian vaults. libgit2's rename
         // detection can turn a simple clean/dirty check into an expensive
         // all-files similarity scan; staging already handles renames as
@@ -5294,11 +5402,14 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             // Foundation strings compare canonically, so an NFC lookup can
             // return false while the NFD directory entry is plainly present.
             // Resolve the real spelling one component at a time instead.
-            let storedDiskPath = repositoryURL.flatMap {
-                workdirStoredForm(of: normalizedPath, in: $0)
-            }
-            if effectiveFlags & GIT_STATUS_WT_DELETED.rawValue != 0,
-               mapIndexStatus(effectiveFlags) == nil,
+            // Only a "deleted" entry needs it, so only then pay for the
+            // directory listings.
+            let mayBeSpellingMismatch = effectiveFlags & GIT_STATUS_WT_DELETED.rawValue != 0
+                && mapIndexStatus(effectiveFlags) == nil
+            let storedDiskPath = mayBeSpellingMismatch
+                ? repositoryURL.flatMap { workdirStoredForm(of: normalizedPath, in: $0) }
+                : nil
+            if mayBeSpellingMismatch,
                let repositoryURL,
                let storedDiskPath {
                 let storedNormalizedPath = storedDiskPath.precomposedStringWithCanonicalMapping
@@ -5641,11 +5752,17 @@ extension LocalGitService {
 
 private final class EvictionCallbackContext {
     let workdirURL: URL
-    init(workdirURL: URL) { self.workdirURL = workdirURL }
+    let attachments: GitLFSService.StagingFilter
+    var leftForAttachmentStep: [String] = []
+    init(workdirURL: URL, attachments: GitLFSService.StagingFilter) {
+        self.workdirURL = workdirURL
+        self.attachments = attachments
+    }
 }
 
 /// Return 1 to skip the path, 0 to include it. Skips iCloud placeholders
-/// (never new files) and evicted originals (never deletions).
+/// (never new files) and evicted originals (never deletions), and leaves
+/// attachments for the step that stores them as pointers.
 nonisolated private func skipICloudEvictionCallback(
     path: UnsafePointer<CChar>?,
     matchedPathspec: UnsafePointer<CChar>?,
@@ -5655,7 +5772,12 @@ nonisolated private func skipICloudEvictionCallback(
     let relativePath = String(cString: path)
     if ICloudEviction.isPlaceholder(path: relativePath) { return 1 }
     let context = Unmanaged<EvictionCallbackContext>.fromOpaque(payload).takeUnretainedValue()
-    return ICloudEviction.isEvicted(path: relativePath, in: context.workdirURL) ? 1 : 0
+    if ICloudEviction.isEvicted(path: relativePath, in: context.workdirURL) { return 1 }
+    if context.attachments.isAttachment(path: relativePath) {
+        context.leftForAttachmentStep.append(relativePath)
+        return 1
+    }
+    return 0
 }
 
 // Recovery manifests are private repository metadata, never diagnostic journals.
@@ -5692,7 +5814,8 @@ extension LocalGitService {
         guard !manifest.incoming.isEmpty, manifest.approval == nil else { return }
         var head = git_oid()
         guard git_reference_name_to_id(&head, repo, "HEAD") == 0 else { return }
-        let kept = try manifest.incoming.filter { try blobID(repo: repo, commitOID: &head, path: $0.path) == $0.expected }
+        let tree = try savedTree(repo: repo, commitOID: &head); defer { git_tree_free(tree) }
+        let kept = try manifest.incoming.filter { try blobID(tree: tree, path: $0.path) == $0.expected }
         guard kept.count != manifest.incoming.count else { return }
         manifest.incoming = kept
         try writeSafety(manifest, repo: repo)
@@ -5719,12 +5842,44 @@ extension LocalGitService {
         for path in paths.sorted() { signature += "\n" + path + ":" + (try workingFingerprint(path, repo: repo)) }
         return SHA256.hash(data: Data(signature.utf8)).description
     }
+    /// Saves the working file's bytes into `.git` and returns their id. Only
+    /// for an approved review, where those exact bytes must be kept. Every
+    /// comparison uses `workingHashID`, which writes nothing.
     private static func workingBlobID(_ path: String, repo: OpaquePointer?) throws -> String? {
         let file = try guardedFile(path, repo: repo)
         guard FileManager.default.fileExists(atPath: file.path) else { return nil }
         var oid = git_oid()
         try git2Check(git_blob_create_from_workdir(&oid, repo, path), context: "Protect reviewed bytes")
         return oidToHex(&oid)
+    }
+    /// The id Git would give the working file, by the same rules as
+    /// `workingBlobID`, without storing a copy of it.
+    private static func workingHashID(_ path: String, repo: OpaquePointer?) throws -> String? {
+        let file = try guardedFile(path, repo: repo)
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        var oid = git_oid()
+        try git2Check(git_repository_hashfile(&oid, repo, path, GIT_OBJECT_BLOB, nil), context: "Compare protected bytes")
+        return oidToHex(&oid)
+    }
+    private static func isAttachmentPointer(_ identifier: String, repo: OpaquePointer?) -> Bool {
+        var oid = git_oid()
+        guard git_oid_fromstr(&oid, identifier) == 0 else { return false }
+        var odb: OpaquePointer?; defer { if let odb { git_odb_free(odb) } }
+        var size = 0
+        var type = GIT_OBJECT_BLOB
+        guard git_repository_odb(&odb, repo) == 0, git_odb_read_header(&size, &type, odb, &oid) == 0, size <= 2048 else { return false }
+        var blob: OpaquePointer?; defer { if let blob { git_blob_free(blob) } }
+        guard git_blob_lookup(&blob, repo, &oid) == 0, let raw = git_blob_rawcontent(blob) else { return false }
+        return GitLFSPointer(data: Data(bytes: raw, count: Int(git_blob_rawsize(blob)))) != nil
+    }
+    /// Whether the working file would be saved as exactly this version.
+    private static func workingFile(_ path: String, matches identifier: String, repo: OpaquePointer?) throws -> Bool {
+        let file = try guardedFile(path, repo: repo)
+        // A downloaded attachment can never hash to its small saved pointer,
+        // so do not read a whole photo or recording to learn that.
+        if let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 2048,
+           isAttachmentPointer(identifier, repo: repo) { return false }
+        return try workingHashID(path, repo: repo) == identifier
     }
 
     private static func safetyURL(repo: OpaquePointer?) throws -> URL {
@@ -5742,10 +5897,19 @@ extension LocalGitService {
         try JSONEncoder().encode(manifest).write(to: safetyURL(repo: repo), options: .atomic)
     }
     private static func blobID(repo: OpaquePointer?, commitOID: UnsafePointer<git_oid>, path: String) throws -> String? {
+        let tree = try savedTree(repo: repo, commitOID: commitOID); defer { git_tree_free(tree) }
+        return try blobID(tree: tree, path: path)
+    }
+    /// The caller frees the tree. Look it up once when checking many paths.
+    private static func savedTree(repo: OpaquePointer?, commitOID: UnsafePointer<git_oid>) throws -> OpaquePointer {
         var commit: OpaquePointer?; defer { if let commit { git_commit_free(commit) } }
         try git2Check(git_commit_lookup(&commit, repo, commitOID), context: "Read saved version")
-        var tree: OpaquePointer?; defer { if let tree { git_tree_free(tree) } }
+        var tree: OpaquePointer?
         try git2Check(git_commit_tree(&tree, commit), context: "Read saved files")
+        guard let tree else { throw LocalGitError.repositoryCorrupted("Saved files are unavailable") }
+        return tree
+    }
+    private static func blobID(tree: OpaquePointer, path: String) throws -> String? {
         var entry: OpaquePointer?; defer { if let entry { git_tree_entry_free(entry) } }
         let code = git_tree_entry_bypath(&entry, tree, path)
         if code == GIT_ENOTFOUND.rawValue { return nil }
@@ -5798,6 +5962,7 @@ extension LocalGitService {
         guard !sources.isEmpty, !additions.isEmpty, additions.count <= 100 else { return [] }
         var head = git_oid()
         try git2Check(git_reference_name_to_id(&head, repo, "HEAD"), context: "Check moved files")
+        let headTree = try savedTree(repo: repo, commitOID: &head); defer { git_tree_free(headTree) }
         func stagedID(_ path: String) -> String? {
             guard var oid = path.withCString({ git_index_get_bypath(index, $0, 0)?.pointee.id }) else { return nil }
             return oidToHex(&oid)
@@ -5806,7 +5971,7 @@ extension LocalGitService {
         for source in sources {
             let old = try guardedFile(source.path, repo: repo)
             guard !FileManager.default.fileExists(atPath: old.path),
-                  try blobID(repo: repo, commitOID: &head, path: source.path) == source.expected else { continue }
+                  try blobID(tree: headTree, path: source.path) == source.expected else { continue }
             let original = stagedID(source.path)
             guard original == nil || original == source.expected else { continue }
             var id = git_oid()
@@ -5820,7 +5985,7 @@ extension LocalGitService {
                 let path = entry.stagingPath
                 let staged = stagedID(path)
                 guard source.path != path, original != nil || staged != nil,
-                      try blobID(repo: repo, commitOID: &head, path: path) == nil,
+                      try blobID(tree: headTree, path: path) == nil,
                       let file = try? guardedFile(path, repo: repo),
                       file.pathExtension.lowercased() == old.pathExtension.lowercased(),
                       let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
@@ -5852,14 +6017,14 @@ extension LocalGitService {
                 let original = stagedID(source.path)
                 guard !FileManager.default.fileExists(atPath: old.path),
                       original == nil || original == source.expected,
-                      try blobID(repo: repo, commitOID: &head, path: source.path) == source.expected,
+                      try blobID(tree: headTree, path: source.path) == source.expected,
                       let text = try? ProtectedNoteText.decode(blobBytes(repo: repo, identifier: source.expected)) else { continue }
                 let available = attachments.filter { original != nil || stagedID($0.value) != nil }
                 for entry in additions where entry.path.lowercased().hasSuffix(".md") {
                     let path = entry.stagingPath
                     let staged = stagedID(path)
                     guard original != nil || staged != nil,
-                          try blobID(repo: repo, commitOID: &head, path: path) == nil,
+                          try blobID(tree: headTree, path: path) == nil,
                           let file = try? guardedFile(path, repo: repo),
                           file.deletingLastPathComponent() == old.deletingLastPathComponent(),
                           let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
@@ -5875,8 +6040,24 @@ extension LocalGitService {
         return Set(uniqueMatches().keys)
     }
 
-    private static func assessLosses(repo: OpaquePointer?) throws -> SyncSafetyReview? {
-        let entries = try statusEntries(repo: repo)
+    /// What a safety check looks at. Each caller checks exactly what it is
+    /// about to change, so no step repeats another step's walk of the vault.
+    enum SafetyScope {
+        /// Everything that differs from the last commit, staged or not.
+        case workingTree
+        /// The changes a caller is about to stage, as it captured them. The
+        /// files themselves are still read fresh.
+        case snapshot([GitStatusEntry])
+        /// What is staged: the content of the next commit.
+        case staged
+    }
+    private static func assessLosses(repo: OpaquePointer?, scope: SafetyScope = .workingTree) throws -> SyncSafetyReview? {
+        let entries: [GitStatusEntry]
+        switch scope {
+        case .workingTree: entries = try statusEntries(repo: repo)
+        case .snapshot(let captured): entries = captured
+        case .staged: entries = try statusEntries(repo: repo, stagedOnly: true)
+        }
         let deleted = entries.filter { !$0.isConflicted && $0.oldPath == nil && ($0.workTreeStatus == .deleted || $0.indexStatus == .deleted) }
         var index: OpaquePointer?; defer { if let index { git_index_free(index) } }
         try git2Check(git_repository_index(&index, repo), context: "Check saved files")
@@ -5888,16 +6069,26 @@ extension LocalGitService {
         try retireSavedProtection(repo: repo, manifest: &manifest)
         let moved = paths.isEmpty ? try verifiedMoves(repo: repo, index: index, entries: entries, incoming: manifest.incoming) : []
         var details: [SyncSafetyReview.Detail] = []
+        // The scan above already compared every file with its saved copy.
+        // A received file it does not list, still saved as received, is
+        // untouched: nothing to read, hash or copy.
+        var changed = Set<String>()
+        for entry in entries {
+            changed.insert(entry.path)
+            if let old = entry.oldPath { changed.insert(old) }
+            if let raw = entry.rawPath { changed.insert(raw) }
+        }
         for received in manifest.incoming where !moved.contains(received.path) {
-            let file = try guardedFile(received.path, repo: repo)
-            let exists = FileManager.default.fileExists(atPath: file.path)
             let staged = received.path.withCString { git_index_get_bypath(index, $0, 0)?.pointee }
             let stagedOID = staged?.id
             let stagedID = stagedOID.map { value -> String in var copy = value; return oidToHex(&copy) }
+            if stagedID == received.expected, !changed.contains(received.path) { continue }
+            let file = try guardedFile(received.path, repo: repo)
+            let exists = FileManager.default.fileExists(atPath: file.path)
             var reason = !exists ? "Missing at this location on the iPhone." :
                 stagedID == nil ? "This file is still on the iPhone, but Git has marked it for removal." : ""
             var removed: [String] = []
-            if exists, stagedID == received.expected, try workingBlobID(received.path, repo: repo) == received.expected { continue }
+            if exists, stagedID == received.expected, try workingFile(received.path, matches: received.expected, repo: repo) { continue }
             if received.path.lowercased().hasSuffix(".md") {
                 // A removed note keeps its reason; an edited note is judged
                 // by the shape of the edit, never by the fact of it.
@@ -5918,7 +6109,7 @@ extension LocalGitService {
             } else if exists, !received.path.hasPrefix(".obsidian/"), let previous = received.previous, previous != received.expected {
                 // Settings files are rewritten by Obsidian constantly; the
                 // newer value simply wins (SYNC_RULES.md, rule B).
-                if try workingBlobID(received.path, repo: repo) == previous || stagedID == previous { reason = "This file went back to an older version" }
+                if try stagedID == previous || workingFile(received.path, matches: previous, repo: repo) { reason = "This file went back to an older version" }
             }
             if !reason.isEmpty {
                 paths.insert(received.path)
@@ -5954,14 +6145,14 @@ extension LocalGitService {
             for version in approval.versions {
                 let staged = version.path.withCString { git_index_get_bypath(index, $0, 0)?.pointee }
                 let stagedID = staged.map { value -> String in var oid = value.id; return oidToHex(&oid) }
-                if try workingBlobID(version.path, repo: repo) != version.oid || stagedID != version.oid { matches = false }
+                if try stagedID != version.oid || workingHashID(version.path, repo: repo) != version.oid { matches = false }
             }
             if matches { return nil } // Only the exact authorized bytes were staged.
         }
         return SyncSafetyReview(paths: paths.sorted(), fingerprint: fingerprint, details: details)
     }
-    private static func guardSuspiciousChanges(repo: OpaquePointer?) throws {
-        if let review = try assessLosses(repo: repo) { throw LocalGitError.suspiciousChanges(review) }
+    private static func guardSuspiciousChanges(repo: OpaquePointer?, scope: SafetyScope = .workingTree) throws {
+        if let review = try assessLosses(repo: repo, scope: scope) { throw LocalGitError.suspiciousChanges(review) }
     }
     func reviewSafetyChanges(approve: Bool, review: SyncSafetyReview) async throws {
         let location = localURL
@@ -6013,7 +6204,7 @@ extension LocalGitService {
             try git2Check(git_index_add_bypath(index, path), context: "Record restored file")
             try git2Check(git_index_write(index), context: "Save restored file index")
             manifest.incoming.removeAll { $0.path == path }
-            if let identifier = try Self.workingBlobID(path, repo: repo) { manifest.incoming.append(ReceivedFile(path: path, expected: identifier, previous: nil)) }
+            if let identifier = try Self.workingHashID(path, repo: repo) { manifest.incoming.append(ReceivedFile(path: path, expected: identifier, previous: nil)) }
             manifest.approval = nil; manifest.approved = nil
             try Self.writeSafety(manifest, repo: repo)
         }.value
@@ -6178,7 +6369,7 @@ extension LocalGitService {
             try git2Check(git_repository_index(&index, repo), context: "Read restored note index")
             try git2Check(git_index_add_bypath(index, preview.path), context: "Record restored note")
             try git2Check(git_index_write(index), context: "Save restored note index")
-            let identifier = try Self.workingBlobID(preview.path, repo: repo)
+            let identifier = try Self.workingHashID(preview.path, repo: repo)
             manifest.incoming.removeAll { $0.path == preview.path }
             if let identifier { manifest.incoming.append(ReceivedFile(path: preview.path, expected: identifier, previous: nil)) }
             manifest.approval = nil; manifest.approved = nil

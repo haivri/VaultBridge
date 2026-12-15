@@ -505,6 +505,9 @@ struct VaultView: View {
             detailDate("Last server check", date: repo?.gitState.lastRemoteCheckDate)
             detailDate("Last full verification", date: repo?.gitState.lastVerifiedDate)
             detailDate("Local files inspected", date: state.lastRepositoryInspectionDate(repoID: repoID))
+            if !coordinatorStatus.isRunning, let run = syncCoordinator.lastRunByRepo[repoID] {
+                detailRow("Last sync took", value: run.plainDuration)
+            }
             Text("Local files refresh while this screen is open. Server checks happen during sync. A local save can still be waiting to upload.")
                 .font(.caption).foregroundStyle(.secondary)
             if let git = repo?.gitState, !git.commitSHA.isEmpty {

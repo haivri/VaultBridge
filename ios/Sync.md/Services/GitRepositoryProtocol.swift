@@ -84,6 +84,11 @@ protocol GitRepositoryProtocol: Sendable {
     func restoreFile(path: String, from commit: String) async throws
     func reviewSafetyChanges(approve: Bool, review: SyncSafetyReview) async throws
     func verifySync(pat: String) async throws -> LocalRepoInfo
+    /// Like `verifySync`, for a run that has just fetched or pushed: checks
+    /// attachments and state without another server connection. A run that
+    /// changed nothing since its own inspection passes that inspection in,
+    /// and it is returned instead of walking the files again.
+    func confirmSync(pat: String, reusing known: LocalRepoInfo?) async throws -> LocalRepoInfo
     func repoInfo() async throws -> LocalRepoInfo
     func createRecoveryReference() async throws -> GitRecoverySnapshot
     func hardReset(referenceName: String) async throws -> String
@@ -97,6 +102,10 @@ extension GitRepositoryProtocol {
     func restoreFile(path: String, from commit: String) async throws { throw LocalGitError.repositoryCorrupted("File recovery is unavailable for this repository.") }
     func reviewSafetyChanges(approve: Bool, review: SyncSafetyReview) async throws { throw LocalGitError.repositoryCorrupted("Recovery is unavailable for this repository.") }
     func verifySync(pat: String) async throws -> LocalRepoInfo { try await repoInfo() }
+    func confirmSync(pat: String, reusing known: LocalRepoInfo?) async throws -> LocalRepoInfo {
+        if let known { return known }
+        return try await repoInfo()
+    }
     func backfillLFSObjects(pat: String) async throws -> GitLFSBackfillResult {
         .empty
     }

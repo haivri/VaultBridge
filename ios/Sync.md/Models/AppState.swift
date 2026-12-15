@@ -3465,6 +3465,9 @@ final class AppState {
                     }
                 }
                 try await repository.pushCurrentBranch(pat: credentials)
+                // A sync run confirms the vault itself as its last step, so
+                // it does not need this walk of the files as well.
+                guard refreshStatus else { return .pushed(nil) }
                 return .pushed(try? await repository.repoInfo())
             }
 
@@ -3496,6 +3499,12 @@ final class AppState {
                         syncStateByRepo[repoID] = info.syncState
                         repos[currentIndex].gitState.remoteCommitSHA = info.commitSHA
                         repos[currentIndex].gitState.lastRemoteCheckDate = Date()
+                    } else {
+                        // The upload itself checked that the server now
+                        // holds this phone's latest save.
+                        repos[currentIndex].gitState.remoteCommitSHA = repos[currentIndex].gitState.commitSHA
+                        repos[currentIndex].gitState.lastRemoteCheckDate = Date()
+                        syncStateByRepo[repoID] = .upToDate
                     }
                     repos[currentIndex].gitState.lastSyncDate = Date()
                     saveRepos()

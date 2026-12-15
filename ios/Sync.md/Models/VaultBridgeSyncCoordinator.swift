@@ -58,6 +58,18 @@ enum VaultBridgeSyncPhase: String, Codable, Sendable {
         }
     }
 
+    /// Short step name for timing lines in the debug log.
+    var timingName: String? {
+        switch self {
+        case .inspecting: "check"
+        case .committing: "save"
+        case .fetching, .comparing, .reconciling, .pulling: "server"
+        case .pushing: "upload"
+        case .verifying: "confirm"
+        default: nil
+        }
+    }
+
     var activity: String {
         switch self {
         case .fetching: "Checking the server"
@@ -81,6 +93,34 @@ struct VaultBridgeSyncStatus: Equatable, Sendable {
         case .inspecting, .committing, .fetching, .comparing, .reconciling, .pulling, .pushing, .verifying: true
         default: false
         }
+    }
+}
+
+/// What the last run cost: time per step and the expensive work it did.
+/// Durations and counts only, so it is safe to show and to log.
+struct VaultBridgeSyncRunSummary: Equatable, Sendable {
+    struct Step: Equatable, Sendable {
+        let name: String
+        var seconds: TimeInterval
+    }
+
+    var finishedAt: Date
+    var seconds: TimeInterval
+    var steps: [Step]
+    var work: SyncWork
+    var outcome: VaultBridgeSyncPhase
+    var automatic: Bool
+
+    var logDetail: String {
+        func s(_ value: TimeInterval) -> String { String(format: "%.2fs", value) }
+        let parts = steps.map { "\($0.name)=\(s($0.seconds))" }.joined(separator: " ")
+        return "result=\(outcome.rawValue) mode=\(automatic ? "automatic" : "manual") total=\(s(seconds))"
+            + (parts.isEmpty ? "" : " " + parts) + " " + work.summary
+    }
+
+    /// "1.8 seconds", for the Sync details row.
+    var plainDuration: String {
+        seconds < 1 ? "under a second" : String(format: seconds < 10 ? "%.1f seconds" : "%.0f seconds", seconds)
     }
 }
 
@@ -182,6 +222,35 @@ final class VaultBridgeSyncCoordinator {
     private var runIDByRepo: [UUID: UUID] = [:]
     private var runModeByRepo: [UUID: String] = [:]
     private var checkpointSHAByRepo: [UUID: String] = [:]
+    private(set) var lastRunByRepo: [UUID: VaultBridgeSyncRunSummary] = [:]
+
+    private struct RunClock {
+        let started = ContinuousClock.now
+        let workBefore: SyncWork
+        let repositoryPath: String
+        let automatic: Bool
+        var steps: [VaultBridgeSyncRunSummary.Step] = []
+        var current: (name: String, started: ContinuousClock.Instant)?
+
+        mutating func enter(_ name: String?) {
+            let now = ContinuousClock.now
+            if let current {
+                if current.name == name { return }
+                let spent = Self.seconds(current.started.duration(to: now))
+                if let index = steps.firstIndex(where: { $0.name == current.name }) {
+                    steps[index].seconds += spent
+                } else {
+                    steps.append(.init(name: current.name, seconds: spent))
+                }
+            }
+            current = name.map { ($0, now) }
+        }
+
+        static func seconds(_ duration: Duration) -> TimeInterval {
+            TimeInterval(duration.components.seconds) + TimeInterval(duration.components.attoseconds) / 1e18
+        }
+    }
+    private var runClockByRepo: [UUID: RunClock] = [:]
 
     func status(for repoID: UUID) -> VaultBridgeSyncStatus {
         statusByRepo[repoID] ?? VaultBridgeSyncStatus()
@@ -265,6 +334,14 @@ final class VaultBridgeSyncCoordinator {
             return
         }
 
+        let repositoryPath = state.vaultURL(for: repoID).path
+        runClockByRepo[repoID] = RunClock(
+            workBefore: SyncWorkCounters.shared.total(repositoryPath: repositoryPath),
+            repositoryPath: repositoryPath,
+            automatic: automatic
+        )
+        defer { finishRunClock(repoID: repoID) }
+
         func stopForAttention(_ message: String) async {
             await update(repo: repo, phase: .attention, message: message)
             if automatic, repo.syncNotificationsEnabled {
@@ -304,7 +381,11 @@ final class VaultBridgeSyncCoordinator {
             // what "complete merge" means.
             await state.loadConflictSession(repoID: repoID)
             var session = state.conflictSessionByRepo[repoID] ?? .none
+            // Set when this run finished a combine or put sheltered edits
+            // back before its normal steps.
+            var repairedFirst = false
             if session.kind == .merge, !session.hasConflicts {
+                repairedFirst = true
                 await update(repo: repo, phase: .reconciling, message: "Finishing the combine")
                 await state.completeMerge(
                     repoID: repoID,
@@ -328,6 +409,7 @@ final class VaultBridgeSyncCoordinator {
             // Edits sheltered by an earlier combine or replacement go back
             // first, so this save includes them.
             if state.shelteredEditsByRepo[repoID] != nil {
+                repairedFirst = true
                 await update(repo: repo, phase: .reconciling, message: "Putting sheltered edits back")
                 let restored = await state.restoreShelteredEdits(repoID: repoID, presentsErrors: !automatic)
                 info = try await state.inspectRepositoryForVaultBridge(repoID: repoID)
@@ -363,13 +445,11 @@ final class VaultBridgeSyncCoordinator {
                     if let latestSHA = state.repo(id: repoID)?.gitState.commitSHA, !latestSHA.isEmpty {
                         checkpointSHAByRepo[repoID] = latestSHA
                     }
-                    // File Provider and editors can finish a coordinated write
-                    // just after the index commit. Give that write a brief
-                    // settling window before deciding another checkpoint is
-                    // required; otherwise all retries can run in under a
-                    // second against a still-moving snapshot.
-                    try await Task.sleep(for: .milliseconds(650))
                 }
+                // No fixed wait here. A write that lands after this look is
+                // caught where it matters: before server changes are brought
+                // in, and by the final confirmation, which leaves it for the
+                // next run instead of holding this one up.
                 info = try await state.inspectRepositoryForVaultBridge(repoID: repoID)
                 entryStatesByPass.append(Self.entryStateSet(info.statusEntries))
                 if entryStatesByPass.count >= 3,
@@ -479,7 +559,14 @@ final class VaultBridgeSyncCoordinator {
             }
 
             await update(repo: repo, phase: .verifying, message: "Checking saved files and attachments")
-            let verified = try await state.verifyRepositoryForVaultBridge(repoID: repoID)
+            // Nothing was saved, received or uploaded, and the first look
+            // already showed this iPhone matching the server the fetch just
+            // confirmed: that look is still the answer. Otherwise look again.
+            let nothingMoved = !committed && !repairedFirst && !shouldPush && pullKind == .upToDate
+                && info.changeCount == 0 && info.syncState == .upToDate
+                && !info.commitSHA.isEmpty && info.commitSHA == info.remoteCommitSHA
+                && state.repo(id: repoID)?.gitState.remoteCommitSHA == info.commitSHA
+            let verified = try await state.confirmRepositoryForVaultBridge(repoID: repoID, reusing: nothingMoved ? info : nil)
             if verified.changeCount > 0 || stillChangingCount > 0 {
                 await update(repo: repo, phase: .idle, message: "Saved work is uploaded. New edits are waiting to sync.", retrySuggested: true)
                 return
@@ -554,6 +641,7 @@ final class VaultBridgeSyncCoordinator {
     private func update(repo: RepoConfig, phase: VaultBridgeSyncPhase, message: String, retrySuggested: Bool = false, verifiedAt: Date? = nil) async {
         let now = Date()
         statusByRepo[repo.id] = VaultBridgeSyncStatus(phase: phase, message: message, date: verifiedAt ?? now, retrySuggested: retrySuggested)
+        runClockByRepo[repo.id]?.enter(phase.timingName)
         #if DEBUG
         // Give UI tests time to observe real stage transitions in the disposable vault.
         if ProcessInfo.processInfo.arguments.contains("-SyncSafetyUITest"),
@@ -572,6 +660,23 @@ final class VaultBridgeSyncCoordinator {
             progress: progress(for: phase),
             checkpointSHA: checkpointSHAByRepo[repo.id].flatMap { $0.isEmpty ? nil : $0 }
         ))
+    }
+
+    /// Closes the run's clock, keeps the result for Sync details, and writes
+    /// one line to the debug log: durations and counts, never names.
+    private func finishRunClock(repoID: UUID) {
+        guard var clock = runClockByRepo.removeValue(forKey: repoID) else { return }
+        clock.enter(nil)
+        let summary = VaultBridgeSyncRunSummary(
+            finishedAt: Date(),
+            seconds: RunClock.seconds(clock.started.duration(to: .now)),
+            steps: clock.steps,
+            work: SyncWorkCounters.shared.total(repositoryPath: clock.repositoryPath) - clock.workBefore,
+            outcome: status(for: repoID).phase,
+            automatic: clock.automatic
+        )
+        lastRunByRepo[repoID] = summary
+        DebugLogger.shared.info("vaultbridge", "Sync run finished", detail: summary.logDetail)
     }
 
     private func scheduleRetryIfNeeded(repoID: UUID, using state: AppState) {
@@ -633,12 +738,21 @@ extension AppState {
         markVaultBridgeRemoteCheckSucceeded(repoID: repoID)
     }
 
-    func verifyRepositoryForVaultBridge(repoID: UUID) async throws -> LocalRepoInfo {
-        guard let repo = repo(id: repoID) else { throw LocalGitError.notCloned }
+    /// The last step of a sync run: attachments and state, without another
+    /// server connection, and published like any other inspection. With
+    /// `reusing`, the run's own inspection stands and the files are not
+    /// walked again.
+    func confirmRepositoryForVaultBridge(repoID: UUID, reusing known: LocalRepoInfo? = nil) async throws -> LocalRepoInfo {
+        guard let repo = repo(id: repoID), repo.isCloned else { throw LocalGitError.notCloned }
         let credentials = authPayload(for: repo)
+        markRepositoryInspectionStarted(repoID: repoID)
         let serialized = try serializedRepository(repoID: repoID)
-        _ = try await serialized.withLease { try await $0.verifySync(pat: credentials) }
-        return try await inspectRepositoryForVaultBridge(repoID: repoID)
+        let info = try await serialized.withLease { repository in
+            guard repository.hasGitDirectory else { throw LocalGitError.notCloned }
+            return try await repository.confirmSync(pat: credentials, reusing: known)
+        }
+        publishInspection(info, repoID: repoID)
+        return info
     }
 
     /// Performs the single status pass that drives the optimized foreground
@@ -651,6 +765,11 @@ extension AppState {
             guard repository.hasGitDirectory else { throw LocalGitError.notCloned }
             return try await repository.repoInfo()
         }
+        publishInspection(info, repoID: repoID)
+        return info
+    }
+
+    private func publishInspection(_ info: LocalRepoInfo, repoID: UUID) {
         if let index = repoIndex(id: repoID) {
             repos[index].gitState.branch = info.branch
             repos[index].gitState.commitSHA = info.commitSHA
@@ -662,7 +781,6 @@ extension AppState {
         statusEntriesByRepo[repoID] = info.statusEntries
         syncStateByRepo[repoID] = info.syncState
         markRepositoryInspectionCompleted(repoID: repoID)
-        return info
     }
 
     func markVaultBridgeRemoteCheckSucceeded(repoID: UUID) {

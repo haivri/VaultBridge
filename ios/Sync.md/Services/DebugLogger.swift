@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Severity level for debug log entries.
 enum LogLevel: String, Codable, Sendable, CaseIterable {
@@ -34,9 +35,16 @@ final class DebugLogger {
     private(set) var entries: [LogEntry] = []
     private let maxEntries = 500
     private let storageKey = "debug_log_entries"
+    private var saveIsPending = false
 
     private init() {
         load()
+        // Lines written in the last second are still only in memory.
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.flush() }
+            }
+        }
     }
 
     // MARK: - Public API
@@ -47,7 +55,7 @@ final class DebugLogger {
         if entries.count > maxEntries {
             entries.removeFirst(entries.count - maxEntries)
         }
-        save()
+        scheduleSave()
     }
 
     func info(_ category: String, _ message: String, detail: String? = nil) {
@@ -64,6 +72,7 @@ final class DebugLogger {
 
     func clear() {
         entries.removeAll()
+        saveIsPending = false
         save()
     }
 
@@ -83,6 +92,23 @@ final class DebugLogger {
     }
 
     // MARK: - Persistence
+
+    /// Writes any lines not yet stored. A sync writes dozens of lines;
+    /// storing the whole log once per line cost more than the lines did.
+    func flush() {
+        guard saveIsPending else { return }
+        saveIsPending = false
+        save()
+    }
+
+    private func scheduleSave() {
+        guard !saveIsPending else { return }
+        saveIsPending = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            self?.flush()
+        }
+    }
 
     private func save() {
         if let data = try? JSONEncoder().encode(entries) {

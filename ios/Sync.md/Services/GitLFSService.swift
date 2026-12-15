@@ -222,6 +222,299 @@ private enum GitLFSCleanStatusCacheStore {
     }
 }
 
+// MARK: - Attachment Inventory
+
+/// Remembers, by content id, which saved files are Git LFS pointers. Finding
+/// the vault's attachments then means reading the index, not unpacking every
+/// saved note. A content id never changes meaning, so an answer cannot go
+/// stale; the list is trimmed to the ids the index still holds.
+private enum GitLFSPointerInventory {
+    private struct Record: Codable {
+        let oid: String
+        let size: Int64
+    }
+
+    private struct Stored: Codable {
+        var version = 1
+        /// Base64 content id of a pointer blob, and the attachment it names.
+        var pointers: [String: Record] = [:]
+        /// Raw content ids, end to end, of blobs known not to be pointers.
+        var plain = Data()
+    }
+
+    private struct State {
+        var pointers: [Data: GitLFSPointer] = [:]
+        var plain: Set<Data> = []
+    }
+
+    private enum Kind {
+        case pointer(GitLFSPointer)
+        case plain
+    }
+
+    private static let lock = NSLock()
+    private static var memory: [String: State] = [:]
+
+    /// Every index entry whose saved content is a pointer.
+    static func entries(repo: OpaquePointer, index: OpaquePointer) -> [(path: String, pointer: GitLFSPointer)] {
+        let cacheURL = git_repository_path(repo).map {
+            URL(fileURLWithPath: String(cString: $0), isDirectory: true)
+                .appendingPathComponent("syncmd", isDirectory: true)
+                .appendingPathComponent("lfs-inventory.json")
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        let known = cacheURL.map(loadLocked) ?? State()
+        var current = State()
+        var learned = false
+        var result: [(path: String, pointer: GitLFSPointer)] = []
+        var odb: OpaquePointer?
+        defer { if let odb { git_odb_free(odb) } }
+
+        let count = git_index_entrycount(index)
+        current.plain.reserveCapacity(count)
+        for offset in 0..<count {
+            guard let entry = git_index_get_byindex(index, offset),
+                  let pathPointer = entry.pointee.path else { continue }
+            var oid = entry.pointee.id
+            let key = withUnsafeBytes(of: oid.id) { Data($0) }
+
+            if let pointer = known.pointers[key] ?? current.pointers[key] {
+                current.pointers[key] = pointer
+                result.append((String(cString: pathPointer), pointer))
+                continue
+            }
+            if known.plain.contains(key) || current.plain.contains(key) {
+                current.plain.insert(key)
+                continue
+            }
+
+            if odb == nil, git_repository_odb(&odb, repo) != 0 { odb = nil }
+            guard let kind = classify(&oid, repo: repo, odb: odb) else { continue }
+            learned = true
+            switch kind {
+            case .pointer(let pointer):
+                current.pointers[key] = pointer
+                result.append((String(cString: pathPointer), pointer))
+            case .plain:
+                current.plain.insert(key)
+            }
+        }
+
+        if let cacheURL,
+           learned || current.plain.count != known.plain.count || current.pointers.count != known.pointers.count {
+            memory[cacheURL.path] = current
+            saveLocked(current, cacheURL: cacheURL)
+        }
+        return result
+    }
+
+    /// Nil when the object cannot be read: nothing is remembered about it.
+    private static func classify(_ oid: inout git_oid, repo: OpaquePointer, odb: OpaquePointer?) -> Kind? {
+        // The header answers "too big to be a pointer" without unpacking a
+        // long note or a photo that was saved without Git LFS.
+        if let odb {
+            var size = 0
+            var type = GIT_OBJECT_BLOB
+            if git_odb_read_header(&size, &type, odb, &oid) == 0,
+               type != GIT_OBJECT_BLOB || size == 0 || size > 2048 {
+                return .plain
+            }
+        }
+        var blob: OpaquePointer?
+        defer { if let blob { git_blob_free(blob) } }
+        guard git_blob_lookup(&blob, repo, &oid) == 0, let blob else { return nil }
+        let size = Int(git_blob_rawsize(blob))
+        guard size > 0, size <= 2048,
+              let raw = git_blob_rawcontent(blob),
+              let pointer = GitLFSPointer(data: Data(bytes: raw, count: size)) else { return .plain }
+        return .pointer(pointer)
+    }
+
+    private static func loadLocked(cacheURL: URL) -> State {
+        if let cached = memory[cacheURL.path] { return cached }
+        var state = State()
+        if let data = try? Data(contentsOf: cacheURL),
+           let stored = try? JSONDecoder().decode(Stored.self, from: data),
+           stored.version == 1 {
+            for (key, record) in stored.pointers {
+                guard let id = Data(base64Encoded: key) else { continue }
+                state.pointers[id] = GitLFSPointer(oid: record.oid, size: record.size)
+            }
+            let width = MemoryLayout.size(ofValue: git_oid().id)
+            if stored.plain.count % width == 0 {
+                state.plain.reserveCapacity(stored.plain.count / width)
+                var start = stored.plain.startIndex
+                while start < stored.plain.endIndex {
+                    let end = start + width
+                    state.plain.insert(Data(stored.plain[start..<end]))
+                    start = end
+                }
+            }
+        }
+        memory[cacheURL.path] = state
+        return state
+    }
+
+    private static func saveLocked(_ state: State, cacheURL: URL) {
+        var stored = Stored()
+        for (key, pointer) in state.pointers {
+            stored.pointers[key.base64EncodedString()] = Record(oid: pointer.oid, size: pointer.size)
+        }
+        stored.plain.reserveCapacity(state.plain.count * MemoryLayout.size(ofValue: git_oid().id))
+        for key in state.plain { stored.plain.append(key) }
+        do {
+            try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(stored).write(to: cacheURL, options: .atomic)
+        } catch {
+            // Best-effort performance cache only; the next pass classifies again.
+        }
+    }
+}
+
+// MARK: - Server-confirmed Attachments
+
+/// Attachments this server has said it holds. An upload only asks about the
+/// ones not listed, so a sync that adds no attachment makes no Git LFS call.
+/// Everything is asked again weekly, after an app update, and on request,
+/// so an attachment the server later lost does not stay hidden.
+enum GitLFSServerConfirmedStore {
+    static let fullCheckInterval: TimeInterval = 7 * 24 * 60 * 60
+
+    private struct Stored: Codable {
+        /// Digest of the endpoint the answers came from; never the address.
+        var server = ""
+        var appBuild = ""
+        var lastFullCheck: Date?
+        var objects: [String] = []
+    }
+
+    private struct State {
+        var server = ""
+        var appBuild = ""
+        var lastFullCheck: Date?
+        var objects: Set<String> = []
+    }
+
+    private static let lock = NSLock()
+    private static var memory: [String: State] = [:]
+
+    static var currentAppBuild: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? ""
+        let build = info?["CFBundleVersion"] as? String ?? ""
+        return "\(version) (\(build))"
+    }
+
+    /// The pointers the server still has to be asked about, and whether this
+    /// is a full check of everything.
+    static func pending(
+        _ pointers: [GitLFSPointer],
+        repositoryURL: URL,
+        server: String,
+        now: Date,
+        appBuild: String = currentAppBuild
+    ) -> (pointers: [GitLFSPointer], isFullCheck: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        let state = loadLocked(cacheURL: cacheURL(repositoryURL: repositoryURL))
+        let isFresh = state.server == server
+            && state.appBuild == appBuild
+            && state.lastFullCheck.map { now.timeIntervalSince($0) >= 0 && now.timeIntervalSince($0) < fullCheckInterval } == true
+        guard isFresh else { return (pointers, true) }
+        return (pointers.filter { !state.objects.contains($0.oid) }, false)
+    }
+
+    /// Records that the server holds these. `fullCheckAt` is set only when
+    /// every attachment in the vault was part of the same question.
+    static func confirm(
+        _ pointers: [GitLFSPointer],
+        repositoryURL: URL,
+        server: String,
+        fullCheckAt: Date? = nil,
+        appBuild: String = currentAppBuild
+    ) {
+        guard !pointers.isEmpty || fullCheckAt != nil else { return }
+        let url = cacheURL(repositoryURL: repositoryURL)
+        lock.lock()
+        defer { lock.unlock() }
+        var state = loadLocked(cacheURL: url)
+        if state.server != server {
+            // Another server's answers say nothing about this one.
+            state = State(server: server)
+        }
+        let before = state.objects.count
+        if let fullCheckAt {
+            // A full check replaces the list, so it cannot grow without bound.
+            state.objects = Set(pointers.map(\.oid))
+            state.lastFullCheck = fullCheckAt
+            state.appBuild = appBuild
+        } else {
+            state.objects.formUnion(pointers.map(\.oid))
+            guard state.objects.count != before else { return }
+        }
+        memory[url.path] = state
+        saveLocked(state, cacheURL: url)
+    }
+
+    /// Forgets every answer, so the next upload asks about everything.
+    static func reset(repositoryURL: URL) {
+        let url = cacheURL(repositoryURL: repositoryURL)
+        lock.lock()
+        defer { lock.unlock() }
+        memory[url.path] = State()
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private static func cacheURL(repositoryURL: URL) -> URL {
+        repositoryURL
+            .appendingPathComponent(".git/syncmd", isDirectory: true)
+            .appendingPathComponent("lfs-server-confirmed.json")
+    }
+
+    private static func loadLocked(cacheURL: URL) -> State {
+        if let cached = memory[cacheURL.path] { return cached }
+        var state = State()
+        if let data = try? Data(contentsOf: cacheURL),
+           let stored = try? JSONDecoder().decode(Stored.self, from: data) {
+            state = State(
+                server: stored.server,
+                appBuild: stored.appBuild,
+                lastFullCheck: stored.lastFullCheck,
+                objects: Set(stored.objects)
+            )
+        }
+        memory[cacheURL.path] = state
+        return state
+    }
+
+    private static func saveLocked(_ state: State, cacheURL: URL) {
+        let stored = Stored(
+            server: state.server,
+            appBuild: state.appBuild,
+            lastFullCheck: state.lastFullCheck,
+            objects: state.objects.sorted()
+        )
+        do {
+            try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(stored).write(to: cacheURL, options: .atomic)
+        } catch {
+            // Best-effort: without the list the next upload simply asks again.
+        }
+    }
+}
+
+struct GitLFSUploadCheck: Sendable, Equatable {
+    /// Attachments the vault refers to.
+    let referenced: Int
+    /// How many of them the server was asked about.
+    let asked: Int
+    let uploaded: Int
+    let wasFullCheck: Bool
+}
+
 // MARK: - .gitattributes LFS Matching
 
 struct GitLFSAttributes: Sendable {
@@ -942,9 +1235,40 @@ final class GitLFSService: @unchecked Sendable {
                     try validateHTTP(verifyResponse, context: "Verify LFS object \(pointer.oid)")
                 }
             }
+            // The server either already had each of these or has just taken
+            // it. Remember that, so later uploads need not ask again.
+            GitLFSServerConfirmedStore.confirm(pointerBatch, repositoryURL: localURL, server: serverKey)
         }
 
         return uploaded
+    }
+
+    /// Uploads whatever the server is missing, asking only about attachments
+    /// it has not already confirmed. Everything is asked again weekly, after
+    /// an app update, and when `fullCheck` is set.
+    @discardableResult
+    func uploadUnconfirmedObjects(_ pointers: [GitLFSPointer], fullCheck: Bool = false) async throws -> GitLFSUploadCheck {
+        let unique = Array(Set(pointers))
+        let server = serverKey
+        if fullCheck { GitLFSServerConfirmedStore.reset(repositoryURL: localURL) }
+        let pending = GitLFSServerConfirmedStore.pending(unique, repositoryURL: localURL, server: server, now: now())
+        let uploaded = try await uploadObjects(pending.pointers)
+        if pending.isFullCheck {
+            GitLFSServerConfirmedStore.confirm(unique, repositoryURL: localURL, server: server, fullCheckAt: now())
+        }
+        return GitLFSUploadCheck(
+            referenced: unique.count,
+            asked: pending.pointers.count,
+            uploaded: uploaded,
+            wasFullCheck: pending.isFullCheck
+        )
+    }
+
+    /// Identifies the server the confirmations belong to without storing its
+    /// address anywhere new.
+    private var serverKey: String {
+        let source = configuredLFSURL()?.absoluteString ?? originRemoteURL() ?? ""
+        return GitLFSPointer.sha256Hex(for: Data(source.utf8))
     }
 
     func createLock(path: String, refName: String? = nil) async throws -> GitLFSLock? {
@@ -1067,25 +1391,9 @@ final class GitLFSService: @unchecked Sendable {
         if git_repository_open(&repository, localURL.path) == 0 {
             var index: OpaquePointer?
             defer { if let index { git_index_free(index) } }
-            if git_repository_index(&index, repository) == 0 {
+            if git_repository_index(&index, repository) == 0, let repository, let index {
                 var result: [DiscoveredPointer] = []
-                var paths: Set<String> = []
-                let count = git_index_entrycount(index)
-                for offset in 0..<count {
-                    guard let entry = git_index_get_byindex(index, offset),
-                          let pathPointer = entry.pointee.path else { continue }
-                    var oid = entry.pointee.id
-                    var blob: OpaquePointer?
-                    defer { if let blob { git_blob_free(blob) } }
-                    guard git_blob_lookup(&blob, repository, &oid) == 0,
-                          let blob,
-                          git_blob_rawsize(blob) <= 2048,
-                          let raw = git_blob_rawcontent(blob),
-                          GitLFSPointer(data: Data(bytes: raw, count: Int(git_blob_rawsize(blob)))) != nil else {
-                        continue
-                    }
-                    paths.insert(String(cString: pathPointer))
-                }
+                let paths = Set(GitLFSPointerInventory.entries(repo: repository, index: index).map(\.path))
                 for path in paths.sorted() {
                     if let pointer = try pointerFileCandidate(
                         path: path,
@@ -1123,6 +1431,9 @@ final class GitLFSService: @unchecked Sendable {
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: fileURL.path, isDirectory: &isDirectory),
               !isDirectory.boolValue else { return nil }
+        // A downloaded attachment is far larger than a pointer. Its size
+        // says so without opening it.
+        if let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 2048 { return nil }
 
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
@@ -1163,6 +1474,8 @@ final class GitLFSService: @unchecked Sendable {
 
                 try storeObject(fileAt: downloadedURL, pointer: pointer)
             }
+            // Just received from this server, so it certainly has them.
+            GitLFSServerConfirmedStore.confirm(pointerBatch, repositoryURL: localURL, server: serverKey)
         }
     }
 
@@ -1188,6 +1501,7 @@ final class GitLFSService: @unchecked Sendable {
     }
 
     private func performBatch(operation: GitLFSOperation, pointers: [GitLFSPointer], forceRefreshAccess: Bool) async throws -> BatchResponse {
+        SyncWorkCounters.shared.record(.attachmentRequest, repositoryPath: localURL.path)
         let access = try await lfsAccess(for: operation, forceRefresh: forceRefreshAccess)
         var request = URLRequest(url: appendBatchPath(to: access.href))
         request.httpMethod = "POST"
@@ -1594,15 +1908,60 @@ extension GitLFSService {
         return candidates.sorted { $0.path.localizedCaseInsensitiveCompare($1.path) == .orderedAscending }
     }
 
+    /// Decides, before anything is staged, which files `cleanAndStageLFSFiles`
+    /// will store as attachments. Staging one of those the ordinary way first
+    /// writes a second full copy of it into `.git` that nothing ever uses.
+    /// A file this names must be handed to `cleanAndStageLFSFiles`, and staged
+    /// the ordinary way if that call does not report it back.
+    struct StagingFilter {
+        private let repositoryURL: URL
+        private let attributes: GitLFSAttributes
+        private let policy: GitLFSAutoTrackingPolicy
+        private let isActive: Bool
+
+        init(repositoryURL: URL, autoTrackingPolicy: GitLFSAutoTrackingPolicy) {
+            self.repositoryURL = repositoryURL
+            self.policy = autoTrackingPolicy
+            let text = (try? String(contentsOf: repositoryURL.appendingPathComponent(".gitattributes"), encoding: .utf8)) ?? ""
+            self.attributes = GitLFSAttributes(text: text)
+            let autoTrackingOff = autoTrackingPolicy.binaryExtensions.isEmpty
+                && autoTrackingPolicy.largeFileThresholdBytes == .max
+            self.isActive = !(autoTrackingOff && text.isEmpty)
+        }
+
+        func isAttachment(path: String) -> Bool {
+            guard isActive else { return false }
+            let fileURL = repositoryURL.appendingPathComponent(path)
+            guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return false }
+            // The cleaning step may see this name in either Unicode form, so
+            // both have to agree before the ordinary step is skipped.
+            let normalized = path.replacingOccurrences(of: "\\", with: "/")
+            for form in Set([normalized.precomposedStringWithCanonicalMapping, normalized.decomposedStringWithCanonicalMapping]) {
+                if let decision = attributes.lfsTrackingDecision(path: form) {
+                    if !decision { return false }
+                    continue
+                }
+                guard let rule = try? policy.rule(forPath: form, fileURL: fileURL), rule != nil else { return false }
+            }
+            return true
+        }
+
+        static func key(_ path: String) -> String {
+            path.replacingOccurrences(of: "\\", with: "/").precomposedStringWithCanonicalMapping
+        }
+    }
+
+    /// Returns the files it staged as attachments, as `StagingFilter.key`s.
+    @discardableResult
     static func cleanAndStageLFSFiles(
         repo: OpaquePointer?,
         index: OpaquePointer?,
         candidatePaths: [String]? = nil,
         autoTrackingPolicy: GitLFSAutoTrackingPolicy = .default
-    ) throws {
+    ) throws -> Set<String> {
         guard let repo,
               let index,
-              let workdirPointer = git_repository_workdir(repo) else { return }
+              let workdirPointer = git_repository_workdir(repo) else { return [] }
 
         let repositoryURL = URL(fileURLWithPath: String(cString: workdirPointer), isDirectory: true)
         let attributesURL = repositoryURL.appendingPathComponent(".gitattributes")
@@ -1611,7 +1970,7 @@ extension GitLFSService {
         if candidatePaths == nil,
            isAutoTrackingDisabled,
            !FileManager.default.fileExists(atPath: attributesURL.path) {
-            return
+            return []
         }
 
         var attributesText = (try? String(contentsOf: attributesURL, encoding: .utf8)) ?? ""
@@ -1619,6 +1978,7 @@ extension GitLFSService {
         let paths = try candidatePaths ?? enumerateWorktreeFiles(in: repositoryURL)
         var didModifyAttributes = false
         var cleanCacheRecords: [GitLFSCleanStatusCacheStore.FileRecord] = []
+        var staged: Set<String> = []
 
         for rawPath in paths {
             let path = rawPath.replacingOccurrences(of: "\\", with: "/")
@@ -1651,6 +2011,9 @@ extension GitLFSService {
                 didModifyAttributes = didModifyAttributes || appended
             }
 
+            // Every attachment handed to this step is read in full, even one
+            // the status pass believes is unchanged. Staging is the check
+            // that does not rely on remembered sizes and times.
             let pointer: GitLFSPointer
             if let existingPointer = try pointerFile(at: fileURL) {
                 pointer = existingPointer
@@ -1661,6 +2024,7 @@ extension GitLFSService {
             }
 
             try addPointer(pointer, path: path, to: index)
+            staged.insert(StagingFilter.key(path))
             cleanCacheRecords.append(
                 GitLFSCleanStatusCacheStore.FileRecord(path: path, pointer: pointer, fileURL: fileURL)
             )
@@ -1671,6 +2035,7 @@ extension GitLFSService {
         if didModifyAttributes {
             try stageGitattributes(in: index)
         }
+        return staged
     }
 
     static func pointersInIndex(
@@ -1723,10 +2088,7 @@ extension GitLFSService {
                 }
             }
         } else {
-            let count = git_index_entrycount(index)
-            for i in 0..<count {
-                collectPointer(from: git_index_get_byindex(index, i))
-            }
+            pointers.formUnion(GitLFSPointerInventory.entries(repo: repo, index: index).map(\.pointer))
         }
 
         return Array(pointers).sorted { $0.oid < $1.oid }

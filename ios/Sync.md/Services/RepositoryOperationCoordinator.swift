@@ -334,6 +334,10 @@ final class SerializedGitRepository: GitRepositoryProtocol, @unchecked Sendable 
         try await run { try await $0.verifySync(pat: pat) }
     }
 
+    func confirmSync(pat: String, reusing known: LocalRepoInfo?) async throws -> LocalRepoInfo {
+        try await run { try await $0.confirmSync(pat: pat, reusing: known) }
+    }
+
     func repoInfo() async throws -> LocalRepoInfo { try await run { try await $0.repoInfo() } }
 
     func createRecoveryReference() async throws -> GitRecoverySnapshot {

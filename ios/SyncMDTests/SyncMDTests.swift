@@ -8842,3 +8842,380 @@ extension SyncMDTests {
         _ = try await commitLocalFixtureChanges(using: service, message: "Recovered selected text")
     }
 }
+
+// MARK: - Sync cost
+
+private final class LFSBatchRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Set<String>] = []
+    var asked: [Set<String>] { lock.withLock { recorded } }
+    func record(_ oids: Set<String>) { lock.withLock { recorded.append(oids) } }
+}
+
+private final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+    init(_ date: Date) { current = date }
+    var date: Date { lock.withLock { current } }
+    func advance(by seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+}
+
+private func looseObjectNames(repoURL: URL) -> Set<String> {
+    let fm = FileManager.default
+    let objects = repoURL.appendingPathComponent(".git/objects", isDirectory: true)
+    var found: Set<String> = []
+    for folder in (try? fm.contentsOfDirectory(atPath: objects.path)) ?? [] where folder.count == 2 {
+        for file in (try? fm.contentsOfDirectory(atPath: objects.appendingPathComponent(folder).path)) ?? [] {
+            found.insert(folder + file)
+        }
+    }
+    return found
+}
+
+private func gitBlobName(for data: Data) -> String {
+    var hasher = Insecure.SHA1()
+    hasher.update(data: Data("blob \(data.count)\0".utf8))
+    hasher.update(data: data)
+    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+}
+
+/// The attachment list two ways: through the saved list, and by opening
+/// every saved file the slow way.
+private func attachmentLists(repoURL: URL) throws -> (cached: Set<GitLFSPointer>, direct: Set<GitLFSPointer>) {
+    var repo: OpaquePointer?
+    defer { if let repo { git_repository_free(repo) } }
+    XCTAssertEqual(git_repository_open(&repo, repoURL.path), 0)
+    var index: OpaquePointer?
+    defer { if let index { git_index_free(index) } }
+    XCTAssertEqual(git_repository_index(&index, repo), 0)
+    var paths: [String] = []
+    for position in 0..<git_index_entrycount(index) {
+        if let entry = git_index_get_byindex(index, position), let path = entry.pointee.path {
+            paths.append(String(cString: path))
+        }
+    }
+    return (
+        Set(try GitLFSService.pointersInIndex(repo: repo, index: index)),
+        Set(try GitLFSService.pointersInIndex(repo: repo, index: index, candidatePaths: paths))
+    )
+}
+
+extension SyncMDTests {
+    @MainActor
+    func testSyncRunCostIsOneScanWhenNothingChangedAndFourForOneNote() async throws {
+        let fm = FileManager.default
+        let folder = "SyncMDTests-Cost-\(UUID().uuidString)"
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let repoURL = docs.appendingPathComponent(folder, isDirectory: true)
+        let originURL = fm.temporaryDirectory.appendingPathComponent("SyncMD-Cost-Origin-\(UUID().uuidString)", isDirectory: true)
+        let persistence = fm.temporaryDirectory.appendingPathComponent("SyncMD-Cost-\(UUID().uuidString).json")
+        try fm.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: repoURL)
+            try? fm.removeItem(at: originURL)
+            try? fm.removeItem(at: persistence)
+        }
+        var raw: OpaquePointer?
+        XCTAssertEqual(git_repository_init(&raw, repoURL.path, 0), 0)
+        git_repository_free(raw)
+
+        let noteURL = repoURL.appendingPathComponent("Daily.md")
+        let setup = LocalGitService(localURL: repoURL)
+        try "morning\n".write(to: noteURL, atomically: true, encoding: .utf8)
+        try await setup.stageAll()
+        let baseSHA = try await setup.commitLocal(message: "Base", authorName: "Tests", authorEmail: "tests@example.com")
+        try makeBareOrigin(at: originURL, copyingObjectsFrom: repoURL, headSHA: baseSHA)
+        try setLocalAndRemoteTrackingRefs(repoURL: repoURL, localSHA: baseSHA, remoteSHA: baseSHA)
+        let remote = "file://localhost\(originURL.path)"
+        try await setup.setRemoteURL(name: "origin", url: remote)
+
+        let config = RepoConfig(
+            id: UUID(),
+            repoURL: remote,
+            branch: "main",
+            authorName: "Tests",
+            authorEmail: "tests@example.com",
+            vaultFolderName: folder,
+            customVaultBookmarkData: nil,
+            customLocationIsParent: false,
+            gitState: GitState(commitSHA: baseSHA, treeSHA: "", branch: "main", blobSHAs: [:], lastSyncDate: Date(timeIntervalSince1970: 0))
+        )
+        let state = AppState(reposFileURL: persistence, loadPersistedState: false)
+        state.repos = [config]
+        let coordinator = VaultBridgeSyncCoordinator()
+
+        // Nothing to do: one look at the files, one question to the server.
+        await coordinator.sync(repoID: config.id, using: state)
+        XCTAssertEqual(coordinator.status(for: config.id).phase, .complete, coordinator.status(for: config.id).message)
+        let quiet = try XCTUnwrap(coordinator.lastRunByRepo[config.id])
+        XCTAssertEqual(quiet.work, SyncWork(scans: 1, fetches: 1, pushes: 0, attachmentRequests: 0), quiet.logDetail)
+        XCTAssertEqual(quiet.outcome, .complete)
+
+        // One edited note: look, look again after saving, guard the upload,
+        // confirm. One fetch before, one upload, one fetch to confirm it.
+        try "morning\nphone line\n".write(to: noteURL, atomically: true, encoding: .utf8)
+        await coordinator.sync(repoID: config.id, using: state)
+        XCTAssertEqual(coordinator.status(for: config.id).phase, .complete, coordinator.status(for: config.id).message)
+        let oneNote = try XCTUnwrap(coordinator.lastRunByRepo[config.id])
+        XCTAssertEqual(oneNote.work, SyncWork(scans: 4, fetches: 2, pushes: 1, attachmentRequests: 0), oneNote.logDetail)
+        let uploadedSHA = try XCTUnwrap(state.repo(id: config.id)?.gitState.commitSHA)
+        XCTAssertNotEqual(uploadedSHA, baseSHA)
+        XCTAssertEqual(refTargetSHA(repoURL: originURL, refName: "refs/heads/main"), uploadedSHA)
+        XCTAssertEqual(state.repo(id: config.id)?.gitState.remoteCommitSHA, uploadedSHA)
+        XCTAssertTrue(oneNote.steps.contains { $0.name == "save" })
+        XCTAssertFalse(oneNote.logDetail.contains("Daily"), "Timing lines carry counts, never names")
+
+        // The other device saved something: one fetch brings it in.
+        let serverSHA = try makeChildCommit(repoURL: originURL, parentSHA: uploadedSHA, message: "Computer")
+        try forceBareBranch(originURL: originURL, refName: "refs/heads/main", sha: serverSHA)
+        await coordinator.sync(repoID: config.id, using: state)
+        XCTAssertEqual(coordinator.status(for: config.id).phase, .complete, coordinator.status(for: config.id).message)
+        let received = try XCTUnwrap(coordinator.lastRunByRepo[config.id])
+        XCTAssertEqual(received.work.fetches, 1, received.logDetail)
+        XCTAssertEqual(received.work.pushes, 0, received.logDetail)
+        XCTAssertLessThanOrEqual(received.work.scans, 4, received.logDetail)
+        XCTAssertEqual(state.repo(id: config.id)?.gitState.commitSHA, serverSHA)
+    }
+
+    func testSafetyCheckLeavesNoCopiesOfReceivedFilesInsideGit() async throws {
+        let fm = FileManager.default
+        let root = try makeTemporaryGitRepository(prefix: "SyncMD-SafetyNoCopies")
+        defer { try? fm.removeItem(at: root) }
+        let service = LocalGitService(localURL: root)
+        func write(_ name: String, _ data: Data) throws {
+            let url = root.appendingPathComponent(name)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url)
+        }
+        try write(".gitattributes", Data("*.pdf filter=lfs diff=lfs merge=lfs -text\n".utf8))
+        try write("Readme.md", Data("vault\n".utf8))
+        try await service.stageAll()
+        _ = try await commitLocalFixtureChanges(using: service, message: "Base")
+        let branch = try await service.repoInfo().branch
+
+        // The other device adds a note and an attachment.
+        let scan = Data((0..<6000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let pointer = GitLFSPointer(oid: GitLFSPointer.sha256Hex(for: scan), size: Int64(scan.count))
+        try await service.createBranch(name: "computer"); try await service.switchBranch(name: "computer")
+        let daily = (0..<24).map { "line \($0)" }.joined(separator: "\n") + "\n"
+        try write("Daily.md", Data(daily.utf8))
+        // Saved the way it travels: a small pointer standing in for the file.
+        try write("Docs/Scan.pdf", Data(pointer.serializedString.utf8))
+        try await service.stageAll()
+        _ = try await commitLocalFixtureChanges(using: service, message: "Computer")
+        try await service.switchBranch(name: branch)
+        try write("Phone.md", Data("phone\n".utf8))
+        try await service.stageAll()
+        _ = try await commitLocalFixtureChanges(using: service, message: "Phone")
+        _ = try await service.mergeBranch(name: "computer", authorName: "Test", authorEmail: "test@example.invalid")
+
+        // The attachment arrives as its real file, as it does after a sync.
+        let objectURL = lfsObjectURL(repoURL: root, pointer: pointer)
+        if !fm.fileExists(atPath: objectURL.path) {
+            try fm.createDirectory(at: objectURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try scan.write(to: objectURL)
+        }
+        let confirmed = try await service.confirmSync(pat: "", reusing: nil)
+        XCTAssertEqual(confirmed.changeCount, 0)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Docs/Scan.pdf")), scan)
+
+        // Every guarded step, with nothing changed: nothing new inside .git.
+        let before = looseObjectNames(repoURL: root)
+        try await service.stageAll()
+        _ = try await service.repoInfo()
+        XCTAssertEqual(looseObjectNames(repoURL: root), before)
+
+        // A save of one unrelated note adds that note, its folder listing and
+        // the save itself, and never a copy of the received attachment.
+        try write("Phone.md", Data("phone\nsecond line\n".utf8))
+        let info = try await service.repoInfo()
+        XCTAssertEqual(info.statusEntries.map(\.path), ["Phone.md"])
+        try await service.stageChanges(info.statusEntries, lfsAutoTrack: true)
+        _ = try await commitLocalFixtureChanges(using: service, message: "Phone edit")
+        let after = looseObjectNames(repoURL: root)
+        XCTAssertEqual(after.subtracting(before).count, 3)
+        XCTAssertFalse(after.contains(gitBlobName(for: scan)), "The safety check must not store the attachment's bytes in .git")
+
+        // An attachment made on this iPhone is saved as its pointer only,
+        // whether it is staged by name or with everything else.
+        let photo = Data((0..<5000).map { UInt8(truncatingIfNeeded: $0 &* 17 &+ 3) })
+        try write("Docs/Photo.pdf", photo)
+        let withPhoto = try await service.repoInfo()
+        XCTAssertEqual(withPhoto.statusEntries.map(\.path), ["Docs/Photo.pdf"])
+        try await service.stageChanges(withPhoto.statusEntries, lfsAutoTrack: true)
+        _ = try await commitLocalFixtureChanges(using: service, message: "Photo")
+        let voice = Data((0..<7000).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 5) })
+        try write("Docs/Voice.pdf", voice)
+        try await service.stageAll()
+        _ = try await commitLocalFixtureChanges(using: service, message: "Voice")
+        let third = Data((0..<4000).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 9) })
+        try write("Docs/Third.pdf", third)
+        try await service.stage(path: "Docs/Third.pdf")
+        _ = try await commitLocalFixtureChanges(using: service, message: "Third")
+        let stored = looseObjectNames(repoURL: root)
+        for (name, bytes) in [("Docs/Photo.pdf", photo), ("Docs/Voice.pdf", voice), ("Docs/Third.pdf", third)] {
+            XCTAssertFalse(stored.contains(gitBlobName(for: bytes)), name)
+            let saved = try XCTUnwrap(GitLFSPointer(data: Data(try headBlobString(repoURL: root, path: name).utf8)), name)
+            XCTAssertEqual(saved.oid, GitLFSPointer.sha256Hex(for: bytes), name)
+            XCTAssertEqual(try Data(contentsOf: lfsObjectURL(repoURL: root, pointer: saved)), bytes, name)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(name)), bytes, name)
+        }
+        let settled = try await service.repoInfo()
+        XCTAssertEqual(settled.changeCount, 0)
+
+        // A run that changed nothing reuses its own look at the files.
+        let known = try await service.repoInfo()
+        let workBefore = SyncWorkCounters.shared.total(repositoryPath: root.path)
+        let reused = try await service.confirmSync(pat: "", reusing: known)
+        XCTAssertEqual((SyncWorkCounters.shared.total(repositoryPath: root.path) - workBefore).scans, 0)
+        XCTAssertEqual(reused.commitSHA, known.commitSHA)
+
+        // Protection still works: losing the received note's lines is caught.
+        try write("Daily.md", Data("line 0\nline 1\n".utf8))
+        do {
+            try await service.stageAll()
+            XCTFail("Losing most of a received note needs a review")
+        } catch LocalGitError.suspiciousChanges { }
+    }
+
+    func testAttachmentListCacheMatchesAFullReadAfterAddChangeDeleteAndRename() async throws {
+        let fm = FileManager.default
+        let root = try makeTemporaryGitRepository(prefix: "SyncMD-LFSInventory")
+        defer { try? fm.removeItem(at: root) }
+        let service = LocalGitService(localURL: root)
+        func bytes(_ seed: Int) -> Data { Data((0..<3000).map { UInt8(truncatingIfNeeded: $0 &* seed &+ seed) }) }
+        func expected(_ contents: [Data]) -> Set<GitLFSPointer> {
+            Set(contents.map { GitLFSPointer(oid: GitLFSPointer.sha256Hex(for: $0), size: Int64($0.count)) })
+        }
+        func save(_ message: String) async throws {
+            try await service.stageAll()
+            _ = try await commitLocalFixtureChanges(using: service, message: message)
+        }
+        func assertLists(_ contents: [Data], _ step: String) throws {
+            let lists = try attachmentLists(repoURL: root)
+            XCTAssertEqual(lists.direct, expected(contents), step)
+            XCTAssertEqual(lists.cached, lists.direct, step)
+            // And again, now answered from the saved list.
+            XCTAssertEqual(try attachmentLists(repoURL: root).cached, lists.direct, step)
+        }
+
+        try "*.pdf filter=lfs diff=lfs merge=lfs -text\n".write(to: root.appendingPathComponent(".gitattributes"), atomically: true, encoding: .utf8)
+        try "note\n".write(to: root.appendingPathComponent("Note.md"), atomically: true, encoding: .utf8)
+        try bytes(3).write(to: root.appendingPathComponent("A.pdf"))
+        try bytes(5).write(to: root.appendingPathComponent("B.pdf"))
+        try await save("Base")
+        try assertLists([bytes(3), bytes(5)], "first read")
+        let cacheURL = root.appendingPathComponent(".git/syncmd/lfs-inventory.json")
+        XCTAssertTrue(fm.fileExists(atPath: cacheURL.path))
+
+        try bytes(7).write(to: root.appendingPathComponent("C.pdf"))
+        try await save("Add")
+        try assertLists([bytes(3), bytes(5), bytes(7)], "added")
+
+        // Same size, moments later: only reading the file can tell.
+        try bytes(11).write(to: root.appendingPathComponent("A.pdf"))
+        try await save("Change")
+        try assertLists([bytes(11), bytes(5), bytes(7)], "changed")
+
+        try fm.removeItem(at: root.appendingPathComponent("B.pdf"))
+        try await save("Delete")
+        try assertLists([bytes(11), bytes(7)], "deleted")
+
+        try fm.createDirectory(at: root.appendingPathComponent("Moved"), withIntermediateDirectories: true)
+        try fm.moveItem(at: root.appendingPathComponent("C.pdf"), to: root.appendingPathComponent("Moved/C.pdf"))
+        try await save("Rename")
+        try assertLists([bytes(11), bytes(7)], "renamed")
+
+        // A damaged list is rebuilt, never trusted.
+        try Data("not json".utf8).write(to: cacheURL)
+        try assertLists([bytes(11), bytes(7)], "damaged list")
+    }
+
+    func testUploadAsksTheServerOnlyAboutAttachmentsItHasNotConfirmed() async throws {
+        let fm = FileManager.default
+        let root = try makeTemporaryGitRepository(prefix: "SyncMD-LFSConfirmed")
+        defer { try? fm.removeItem(at: root) }
+        var repository: OpaquePointer?
+        XCTAssertEqual(git_repository_open(&repository, root.path), 0)
+        var remote: OpaquePointer?
+        XCTAssertEqual(git_remote_create(&remote, repository, "origin", "https://github.com/example/vault.git"), 0)
+        if let remote { git_remote_free(remote) }
+        if let repository { git_repository_free(repository) }
+
+        func attachment(_ text: String) throws -> GitLFSPointer {
+            let data = Data(text.utf8)
+            let pointer = GitLFSPointer(oid: GitLFSPointer.sha256Hex(for: data), size: Int64(data.count))
+            let url = lfsObjectURL(repoURL: root, pointer: pointer)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url)
+            return pointer
+        }
+        let first = try attachment("first\n"), second = try attachment("second\n"), third = try attachment("third\n")
+
+        let recorder = LFSBatchRecorder()
+        let transport = MockGitLFSTransport { _, body in
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(body)) as? [String: Any])
+            let objects = try XCTUnwrap(payload["objects"] as? [[String: Any]])
+            recorder.record(Set(objects.compactMap { $0["oid"] as? String }))
+            // No actions: the server already holds every one it was asked about.
+            let held = objects.map { ["oid": $0["oid"] ?? "", "size": $0["size"] ?? 0] }
+            return (try JSONSerialization.data(withJSONObject: ["objects": held]), 200)
+        }
+        let clock = TestClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let service = GitLFSService(
+            localURL: root,
+            credentials: .gitHubPAT("ghp_test"),
+            transport: transport,
+            now: { clock.date }
+        )
+
+        // Never checked: everything is asked once.
+        var check = try await service.uploadUnconfirmedObjects([first, second])
+        XCTAssertTrue(check.wasFullCheck)
+        XCTAssertEqual(check.asked, 2)
+        XCTAssertEqual(recorder.asked, [[first.oid, second.oid]])
+
+        // Nothing new: no call at all.
+        check = try await service.uploadUnconfirmedObjects([first, second])
+        XCTAssertFalse(check.wasFullCheck)
+        XCTAssertEqual(check.asked, 0)
+        XCTAssertEqual(recorder.asked.count, 1)
+
+        // One new attachment: only that one is asked about.
+        check = try await service.uploadUnconfirmedObjects([first, second, third])
+        XCTAssertEqual(check.asked, 1)
+        XCTAssertEqual(recorder.asked.last, [third.oid])
+        check = try await service.uploadUnconfirmedObjects([first, second, third])
+        XCTAssertEqual(check.asked, 0)
+        XCTAssertEqual(recorder.asked.count, 2)
+
+        // A week later everything is asked again.
+        clock.advance(by: GitLFSServerConfirmedStore.fullCheckInterval + 60)
+        check = try await service.uploadUnconfirmedObjects([first, second, third])
+        XCTAssertTrue(check.wasFullCheck)
+        XCTAssertEqual(recorder.asked.last, [first.oid, second.oid, third.oid])
+        check = try await service.uploadUnconfirmedObjects([first, second, third])
+        XCTAssertEqual(check.asked, 0)
+        XCTAssertEqual(recorder.asked.count, 3)
+
+        // Git Tools' check forgets the answers and asks about everything.
+        check = try await service.uploadUnconfirmedObjects([first, second, third], fullCheck: true)
+        XCTAssertTrue(check.wasFullCheck)
+        XCTAssertEqual(recorder.asked.count, 4)
+        XCTAssertEqual(recorder.asked.last?.count, 3)
+
+        // So does an app update, and so does a different server.
+        let all = [first, second, third]
+        var pending = GitLFSServerConfirmedStore.pending(all, repositoryURL: root, server: "elsewhere", now: clock.date)
+        XCTAssertTrue(pending.isFullCheck)
+        XCTAssertEqual(pending.pointers.count, 3)
+        let stored = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent(".git/syncmd/lfs-server-confirmed.json"))) as? [String: Any])
+        let server = try XCTUnwrap(stored["server"] as? String)
+        XCTAssertFalse(server.contains("github.com"), "The list keeps a digest of the server, never its address")
+        pending = GitLFSServerConfirmedStore.pending(all, repositoryURL: root, server: server, now: clock.date)
+        XCTAssertFalse(pending.isFullCheck)
+        XCTAssertTrue(pending.pointers.isEmpty)
+        pending = GitLFSServerConfirmedStore.pending(all, repositoryURL: root, server: server, now: clock.date, appBuild: "another build")
+        XCTAssertTrue(pending.isFullCheck)
+    }
+}
