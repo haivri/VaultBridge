@@ -626,7 +626,7 @@ final class VaultBridgeSyncCoordinator {
             }
             state.markVaultBridgeVerificationSucceeded(repoID: repoID, sha: verified.commitSHA)
             state.safetyReviewByRepo.removeValue(forKey: repoID)
-            await update(repo: repo, phase: .complete, message: "All saved — you’re all set. This iPhone and the server match.")
+            await update(repo: repo, phase: .complete, message: "All saved — you’re all set. This \(UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone") and the server match.")
             // Automatic successes are deliberately quiet. The persistent card
             // carries the result; notifications are reserved for useful choices.
 

@@ -222,6 +222,7 @@ struct VaultBridgeDashboardView: View {
         } actions: {
             Button("Add Vault") { showAddRepo = true }
                 .buttonStyle(.borderedProminent)
+            NavigationLink("Privacy Policy") { PrivacyPolicyView() }
         }
     }
 

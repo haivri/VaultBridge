@@ -499,7 +499,7 @@ struct VaultView: View {
         if state.safetyReviewByRepo[repoID] != nil {
             return "Saving is paused. Check each file against its last saved version before syncing."
         }
-        if verifiedComplete { return "This iPhone and the server match. Checked \(relativeAge(coordinatorStatus.date) ?? "just now")." }
+        if verifiedComplete { return "This \(UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone") and the server match. Checked \(relativeAge(coordinatorStatus.date) ?? "just now")." }
         if changeCount > 0 { return "Your files are on this iPhone. New edits are waiting to be saved and uploaded." }
         if coordinatorStatus.message != "Ready" { return coordinatorStatus.message }
         return "VaultBridge checks for updates and saves your work when it can run. Last server check: \(relativeAge(repo?.gitState.lastRemoteCheckDate) ?? "not checked yet")."

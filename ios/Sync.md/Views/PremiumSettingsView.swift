@@ -92,7 +92,7 @@ struct PremiumSettingsView: View {
                 }
 
                 Section("Privacy & terms") {
-                    Link("Privacy Policy", destination: URL(string: "https://gitsyncmd.app/privacy.html")!)
+                    NavigationLink("Privacy Policy") { PrivacyPolicyView() }
                     Link("Terms of Use", destination: URL(string: "https://gitsyncmd.app/terms.html")!)
                     Button("Request data access or deletion") {
                         FeedbackHelper.openPrivacyRequestMailClient()

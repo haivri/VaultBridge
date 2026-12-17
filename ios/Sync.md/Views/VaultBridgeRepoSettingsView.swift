@@ -110,6 +110,7 @@ struct VaultBridgeRepoSettingsView: View {
                 }
 
                 Section {
+                    NavigationLink("Privacy Policy") { PrivacyPolicyView() }
                     NavigationLink("Debug Log") { DebugLogView() }
                 } header: {
                     Text("Diagnostics")
