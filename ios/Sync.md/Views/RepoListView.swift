@@ -192,9 +192,6 @@ struct RepoListView: View {
                 guard MarketingCapture.isActive,
                       !MarketingCaptureCoordinator.shared.hasStarted else { return }
                 MarketingCaptureCoordinator.shared.hasStarted = true
-                #if targetEnvironment(simulator)
-                MarketingDemoSeeder.seed(into: state)
-                #endif
 
                 Task {
                     try? await Task.sleep(for: .milliseconds(1500))
