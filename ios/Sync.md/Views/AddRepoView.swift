@@ -49,36 +49,29 @@ struct AddRepoView: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                Color.brutalBg.ignoresSafeArea()
-
-                ScrollView {
-                    VStack(spacing: 12) {
-                        repoSelectionSection
-
-                        if localRepoURL != nil {
-                            localRepoConfigSection
-                            addLocalRepoButton
-                        } else if !selectedRepoURL.isEmpty {
-                            configSection
-                            authSection
-                            cloneLocationSection
-                            addButton
-                        }
+            Form {
+                repoSelectionSection
+                if localRepoURL != nil {
+                    Group {
+                        localRepoConfigSection
+                        addLocalRepoButton
                     }
-                        .padding(.top, 12)
-                        .padding(.bottom, 40)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                } else if !selectedRepoURL.isEmpty {
+                    Group {
+                        configSection
+                        authSection
+                        cloneLocationSection
+                        addButton
                     }
-                    .scrollIndicators(.hidden)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
                 }
+            }
+            .navigationTitle("Add Repository")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .principal) {
-                    Text("ADD REPOSITORY")
-                        .font(.system(size: 12, weight: .black, design: .monospaced))
-                        .foregroundStyle(Color.brutalText)
-                        .tracking(2)
-                }
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
                         dismiss()
@@ -87,6 +80,7 @@ struct AddRepoView: View {
             }
             .sheet(isPresented: $showRepoPicker) {
                 RepoPickerView(repos: state.gitHubRepos) { repo in
+                    showManualEntry = false
                     selectedRepoURL = repo.htmlURL
                     selectedBranch = repo.defaultBranch
                     vaultName = repo.name
@@ -155,168 +149,78 @@ struct AddRepoView: View {
 
     // MARK: - Repo Selection Section
 
-    private var repoSelectionSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            BSectionHeader(title: String(localized: "Repository"))
-                .padding(.horizontal, 20)
-
-            VStack(spacing: 0) {
-                // Pick from GitHub
-                Button {
-                    showRepoPicker = true
-                } label: {
-                    HStack(spacing: 12) {
-                        Text("📋")
-                            .font(.system(size: 18))
-                            .frame(width: 32)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            if selectedRepoURL.isEmpty || showManualEntry || localRepoURL != nil {
-                                Text("Pick from GitHub")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(Color.brutalText)
-                                Text("Select from your repositories")
-                                    .font(.system(size: 13, design: .monospaced))
-                                    .foregroundStyle(Color.brutalText)
-                            } else if let parsed = GitHubService.parseRepoURL(selectedRepoURL) {
-                                Text("\(parsed.owner)/\(parsed.repo)")
-                                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(Color.brutalText)
-                                Text("Tap to change")
-                                    .font(.system(size: 13, design: .monospaced))
-                                    .foregroundStyle(Color.brutalText)
-                            }
-                        }
-
-                        Spacer()
-
-                        if state.isLoadingRepos {
-                            ProgressView().controlSize(.small)
-                        } else if !selectedRepoURL.isEmpty && !showManualEntry && localRepoURL == nil {
-                            BBadge(text: String(localized: "selected"), style: .success)
-                        } else {
-                            Text("→")
-                                .font(.system(size: 13, design: .monospaced))
-                                .foregroundStyle(Color.brutalText)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
+    private func sourceRow(_ title: String, detail: String, icon: String,
+                           selected: Bool = false, loading: Bool = false,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .foregroundStyle(.tint)
+                    .frame(width: 26)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.headline).foregroundStyle(.primary)
+                    Text(detail).font(.subheadline).foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-
-                BDivider(label: String(localized: "or")).padding(.horizontal, 16).padding(.vertical, 10)
-
-                // Select local repository
-                Button {
-                    folderPickerPurpose = .localRepo
-                    showFolderPicker = true
-                } label: {
-                    HStack(spacing: 12) {
-                        Text("📁")
-                            .font(.system(size: 18))
-                            .frame(width: 32)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            if let localURL = localRepoURL {
-                                Text(localURL.lastPathComponent)
-                                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(Color.brutalText)
-                                Text("Tap to change")
-                                    .font(.system(size: 13, design: .monospaced))
-                                    .foregroundStyle(Color.brutalText)
-                            } else {
-                                Text("Open Existing Repository")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(Color.brutalText)
-                                Text("Select a git repo on this device")
-                                    .font(.system(size: 13, design: .monospaced))
-                                    .foregroundStyle(Color.brutalText)
-                            }
-                        }
-
-                        Spacer()
-
-                        if localRepoURL != nil {
-                            BBadge(text: String(localized: "selected"), style: .success)
-                        } else {
-                            Text("→")
-                                .font(.system(size: 13, design: .monospaced))
-                                .foregroundStyle(Color.brutalText)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
-                }
-                .buttonStyle(.plain)
-
-                if let error = localRepoError {
-                    BDivider().padding(.horizontal, 16)
-                    HStack(spacing: 6) {
-                        BBadge(text: String(localized: "ERROR"), style: .error)
-                        Text(error)
-                            .font(.system(size: 14, design: .monospaced))
-                            .foregroundStyle(Color.brutalError)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                }
-
-                BDivider(label: String(localized: "or")).padding(.horizontal, 16).padding(.vertical, 10)
-
-                // Manual URL entry
-                if showManualEntry {
-                    VStack(alignment: .leading, spacing: 8) {
-                        BTextField(
-                            label: String(localized: "Repository URL"),
-                            text: $selectedRepoURL,
-                            placeholder: "https://host/user/repo or git@host:user/repo.git",
-                            autocapitalization: .never
-                        )
-                        .padding(.horizontal, 16)
-
-                        if !selectedRepoURL.isEmpty && GitRemoteURL.parse(selectedRepoURL) == nil {
-                            HStack(spacing: 6) {
-                                BBadge(text: String(localized: "INVALID URL"), style: .error)
-                                Text("Use HTTPS, SSH, git://, file://, or owner/repo.")
-                                    .font(.system(size: 13, design: .monospaced))
-                                    .foregroundStyle(Color.brutalError)
-                            }
-                            .padding(.horizontal, 16)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                    .onChange(of: selectedRepoURL) { _, newValue in
-                        if let parsed = GitRemoteURL.parse(newValue) {
-                            vaultName = parsed.repoName
-                        }
-                        configureAuthDefaults(for: newValue)
-                    }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if loading {
+                    ProgressView()
                 } else {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showManualEntry = true
-                            selectedRepoURL = ""
-                            configureAuthDefaults(for: "")
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text("🔗")
-                            Text("ENTER URL MANUALLY")
-                                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                .foregroundStyle(Color.brutalText)
-                                .tracking(1)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                    }
-                    .buttonStyle(.plain)
+                    Image(systemName: selected ? "checkmark" : "chevron.right")
+                        .font(.footnote.bold())
+                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                        .accessibilityHidden(true)
                 }
             }
-            .background(Color.brutalBg)
-            .overlay(Rectangle().strokeBorder(Color.brutalBorder, lineWidth: 1))
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
 
-            .padding(.horizontal, 20)
+    private var repoSelectionSection: some View {
+        Section("Repository") {
+            let github = showManualEntry || localRepoURL != nil ? nil : GitHubService.parseRepoURL(selectedRepoURL)
+            sourceRow(github.map { "\($0.owner)/\($0.repo)" } ?? String(localized: "Pick from GitHub"),
+                      detail: github == nil ? String(localized: "Select from your repositories") : String(localized: "Tap to change"),
+                      icon: "cloud", selected: github != nil, loading: state.isLoadingRepos) {
+                showRepoPicker = true
+            }
+            sourceRow(localRepoURL?.lastPathComponent ?? String(localized: "Open Existing Repository"),
+                      detail: localRepoURL == nil ? String(localized: "Choose a Git folder on this iPhone or iPad") : String(localized: "Tap to change"),
+                      icon: "folder", selected: localRepoURL != nil) {
+                folderPickerPurpose = .localRepo
+                showFolderPicker = true
+            }
+            if let error = localRepoError {
+                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+            }
+            if showManualEntry {
+                TextField("Repository URL", text: $selectedRepoURL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onChange(of: selectedRepoURL) { _, newValue in
+                        if let parsed = GitRemoteURL.parse(newValue) { vaultName = parsed.repoName }
+                        configureAuthDefaults(for: newValue)
+                    }
+                if !selectedRepoURL.isEmpty && GitRemoteURL.parse(selectedRepoURL) == nil {
+                    Label("Use HTTPS, SSH, git://, file://, or owner/repo.", systemImage: "exclamationmark.triangle")
+                        .font(.footnote).foregroundStyle(.red)
+                }
+            } else {
+                sourceRow(String(localized: "Enter URL Manually"),
+                          detail: String(localized: "Connect to Forgejo or another Git host"), icon: "link") {
+                    localRepoURL = nil
+                    localRepoBookmarkData = nil
+                    localRepoError = nil
+                    selectedRepoURL = ""
+                    showManualEntry = true
+                    configureAuthDefaults(for: "")
+                }
+            }
         }
     }
 
@@ -376,7 +280,7 @@ struct AddRepoView: View {
                     if canUseGitHubPAT && state.isSignedIn {
                         authOption(
                             method: .gitHubPAT,
-                            icon: "🐙",
+                            icon: "person.crop.circle",
                             title: String(localized: "GitHub Account"),
                             subtitle: String(localized: "Use your signed-in GitHub token")
                         )
@@ -385,7 +289,7 @@ struct AddRepoView: View {
 
                     authOption(
                         method: .none,
-                        icon: "🌐",
+                        icon: "globe",
                         title: String(localized: "No Authentication"),
                         subtitle: isSSH
                             ? String(localized: "Only works for public SSH remotes")
@@ -396,7 +300,7 @@ struct AddRepoView: View {
 
                     authOption(
                         method: .httpsToken,
-                        icon: "🔑",
+                        icon: "key",
                         title: String(localized: "HTTPS Token / Password"),
                         subtitle: String(localized: "GitLab, Gitea, Bitbucket, or self-hosted HTTPS")
                     )
@@ -405,7 +309,7 @@ struct AddRepoView: View {
 
                     authOption(
                         method: .sshKey,
-                        icon: "🗝️",
+                        icon: "lock.shield",
                         title: String(localized: "SSH Private Key"),
                         subtitle: String(localized: "For git@host:owner/repo.git or ssh:// remotes")
                     )
@@ -425,7 +329,7 @@ struct AddRepoView: View {
             }
         } label: {
             HStack(spacing: 12) {
-                Text(icon)
+                Image(systemName: icon).accessibilityHidden(true)
                     .font(.system(size: 18))
                     .frame(width: 32)
 
@@ -561,7 +465,7 @@ struct AddRepoView: View {
                         let repoDir = customURL.appendingPathComponent(vaultName)
 
                         HStack(spacing: 12) {
-                            Text("📁")
+                            Image(systemName: "folder").accessibilityHidden(true)
                                 .font(.system(size: 18))
                                 .frame(width: 32)
                             VStack(alignment: .leading, spacing: 3) {
@@ -591,7 +495,7 @@ struct AddRepoView: View {
                     } else {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
-                                Text("📁")
+                                Image(systemName: "folder").accessibilityHidden(true)
                                     .font(.system(size: 16))
                                 TextField("folder-name", text: $vaultName)
                                     .font(.system(size: 14, design: .monospaced))
@@ -625,7 +529,7 @@ struct AddRepoView: View {
                         showFolderPicker = true
                     } label: {
                         HStack(spacing: 6) {
-                            Text("📂")
+                            Image(systemName: "folder.badge.plus").accessibilityHidden(true)
                             Text(
                                 customVaultURL != nil
                                     ? String(localized: "CHANGE LOCATION")
@@ -656,7 +560,7 @@ struct AddRepoView: View {
                 if let localURL = localRepoURL {
                     BCard(padding: 14, bg: .brutalSurface) {
                         HStack(spacing: 12) {
-                            Text("📁").font(.system(size: 18))
+                            Image(systemName: "folder").accessibilityHidden(true).font(.system(size: 18))
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(localURL.lastPathComponent)
                                     .font(.system(size: 13, weight: .semibold, design: .monospaced))
