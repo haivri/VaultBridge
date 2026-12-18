@@ -252,7 +252,12 @@ struct LocalRepoInfo: Sendable {
 // MARK: - libgit2 Helpers
 
 /// Get the last libgit2 error message.
-private func git2ErrorMessage(fallback: String? = nil) -> String {
+///
+/// libgit2 keeps its last error per thread, so this and the checks below are
+/// `nonisolated`: they must run on the thread that made the failing call.
+/// Left on the main actor they hop there first and read the main thread's
+/// last error instead, which is how a real failure became "Unknown git error".
+nonisolated private func git2ErrorMessage(fallback: String? = nil) -> String {
     if let err = git_error_last(), let message = err.pointee.message {
         let trimmed = String(cString: message).trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty, trimmed.lowercased() != "no error" {
@@ -270,7 +275,7 @@ private func git2ErrorMessage(fallback: String? = nil) -> String {
 
 /// Call a libgit2 function and throw if it returns an error code.
 @discardableResult
-private func git2Check(_ code: Int32, context: String = "", fallback: String? = nil) throws -> Int32 {
+nonisolated private func git2Check(_ code: Int32, context: String = "", fallback: String? = nil) throws -> Int32 {
     guard code >= 0 else {
         let msg = git2ErrorMessage(fallback: fallback)
         let full = context.isEmpty ? msg : "\(context): \(msg)"
@@ -279,10 +284,21 @@ private func git2Check(_ code: Int32, context: String = "", fallback: String? = 
     return code
 }
 
+/// Takes a ref's lock for a transaction. A lock already on disk is reported
+/// by the ref's name alone, in words `SyncFailure` knows as a leftover lock,
+/// so a sync run can clear one an interrupted pull left behind.
+nonisolated private func git2LockRef(_ transaction: OpaquePointer?, _ refName: String, context: String) throws {
+    let code = git_transaction_lock_ref(transaction, refName)
+    if code == GIT_ELOCKED.rawValue {
+        throw LocalGitError.libgit2("\(context): failed to lock '\(refName).lock'")
+    }
+    try git2Check(code, context: context)
+}
+
 /// Like `git2Check`, but preserves SSH host-key trust failures captured by the
 /// transport callback instead of flattening them into a generic libgit2 error.
 @discardableResult
-private func git2TransportCheck(
+nonisolated private func git2TransportCheck(
     _ code: Int32,
     context: String = "",
     fallback: String? = nil,
@@ -364,7 +380,7 @@ private func makeStrarray(_ cStr: UnsafeMutablePointer<CChar>, into arr: inout g
 // MARK: - Credential Callback
 
 /// Context passed through libgit2's credential callback payload.
-private class CredentialContext {
+nonisolated private class CredentialContext {
     let credentials: GitRemoteCredentials
     let remoteURL: String?
     let hostKeyTrustStore: any GitLFSSSHHostKeyTrustStore
@@ -1152,8 +1168,8 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
             var refTransaction: OpaquePointer?
             defer { if let refTransaction { git_transaction_free(refTransaction) } }
             try git2Check(git_transaction_new(&refTransaction, repo), context: "Create fast-forward ref transaction")
-            try git2Check(git_transaction_lock_ref(refTransaction, "HEAD"), context: "Lock HEAD for fast-forward")
-            try git2Check(git_transaction_lock_ref(refTransaction, localRefName), context: "Lock branch for fast-forward")
+            try git2LockRef(refTransaction, "HEAD", context: "Lock HEAD for fast-forward")
+            try git2LockRef(refTransaction, localRefName, context: "Lock branch for fast-forward")
 
             var lockedHead: OpaquePointer?
             defer { if let lockedHead { git_reference_free(lockedHead) } }
@@ -2229,8 +2245,8 @@ final class LocalGitService: GitRepositoryProtocol, @unchecked Sendable {
                 var transaction: OpaquePointer?
                 defer { if let transaction { git_transaction_free(transaction) } }
                 try git2Check(git_transaction_new(&transaction, repo), context: "Protect merge branch")
-                try git2Check(git_transaction_lock_ref(transaction, "HEAD"), context: "Lock merge HEAD")
-                if refName != "HEAD" { try git2Check(git_transaction_lock_ref(transaction, refName), context: "Lock merge branch") }
+                try git2LockRef(transaction, "HEAD", context: "Lock merge HEAD")
+                if refName != "HEAD" { try git2LockRef(transaction, refName, context: "Lock merge branch") }
                 var current = git_oid()
                 try git2Check(git_reference_name_to_id(&current, repo, "HEAD"), context: "Recheck merge HEAD")
                 guard git_oid_equal(&current, headOid) != 0 else { throw LocalGitError.mergeBlockedByLocalChanges }

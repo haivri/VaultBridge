@@ -3,8 +3,10 @@ import CryptoKit
 import Clibgit2
 import libgit2
 
+/// `nonisolated` so it reads libgit2's per-thread error on the thread that
+/// made the failing call, not the main thread's.
 @discardableResult
-private func lfsGitCheck(_ code: Int32, context: String) throws -> Int32 {
+nonisolated private func lfsGitCheck(_ code: Int32, context: String) throws -> Int32 {
     guard code >= 0 else {
         let message: String
         if let err = git_error_last(), let cMessage = err.pointee.message {

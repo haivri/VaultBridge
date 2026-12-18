@@ -3182,6 +3182,67 @@ final class SyncMDTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "remote\n")
     }
 
+    func testLocalGitFastForwardNamesALeftoverRefLockAndLeavesTheVaultAlone() async throws {
+        let repoURL = try makeTemporaryGitRepository(prefix: "SyncMD-LeftoverRefLock")
+        defer { try? FileManager.default.removeItem(at: repoURL) }
+        let originURL = FileManager.default.temporaryDirectory.appendingPathComponent("SyncMD-LeftoverRefLock-Origin-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: originURL) }
+        let fileURL = repoURL.appendingPathComponent("README.md")
+        let setup = LocalGitService(localURL: repoURL)
+
+        try "base\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        try await setup.stage(path: "README.md")
+        _ = try await setup.commitLocal(message: "Base", authorName: "Tests", authorEmail: "tests@example.com")
+        let baseSHA = try await setup.repoInfo().commitSHA
+        try "remote\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        try await setup.stage(path: "README.md")
+        let remoteSHA = try await setup.commitLocal(message: "Remote", authorName: "Tests", authorEmail: "tests@example.com")
+        try makeBareOrigin(at: originURL, copyingObjectsFrom: repoURL, headSHA: remoteSHA)
+        try setLocalAndRemoteTrackingRefs(repoURL: repoURL, localSHA: baseSHA, remoteSHA: remoteSHA)
+        try checkoutHeadTree(repoURL: repoURL)
+        try await setup.setRemoteURL(name: "origin", url: "file://localhost\(originURL.path)")
+
+        // What a pull cut off while it held its ref locks leaves behind.
+        for name in ["HEAD.lock", "refs/heads/main.lock"] {
+            let lock = repoURL.appendingPathComponent(".git/\(name)")
+            try Data().write(to: lock)
+            do {
+                _ = try await LocalGitService(localURL: repoURL).executePullOnly(pat: "", expectedBranch: "main")
+                XCTFail("Expected the leftover \(name) to stop the fast-forward")
+            } catch let error as LocalGitError {
+                guard case .libgit2(let detail) = error else { return XCTFail("Unexpected error: \(error)") }
+                // Named by the ref alone: no folder path, and never "unknown".
+                XCTAssertTrue(detail.hasSuffix("failed to lock '\(name)'"), detail)
+                XCTAssertFalse(detail.contains(repoURL.path), detail)
+                XCTAssertEqual(SyncFailure.classify(error), .clearStaleLock)
+            }
+            // Nothing moved: the note, the branch and the lock are as they were.
+            XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "base\n")
+            let blockedInfo = try await setup.repoInfo()
+            XCTAssertEqual(blockedInfo.commitSHA, baseSHA)
+            try FileManager.default.removeItem(at: lock)
+        }
+
+        // With the leftovers gone the same pull goes through.
+        let pulled = try await LocalGitService(localURL: repoURL).executePullOnly(pat: "", expectedBranch: "main")
+        XCTAssertEqual(pulled.pullResult?.newCommitSHA, remoteSHA)
+        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "remote\n")
+    }
+
+    /// libgit2 keeps its last error per thread. Git work runs off the main
+    /// thread, so the message must be read there too, not on the main actor.
+    func testLocalGitErrorCarriesTheMessageFromTheThreadThatFailed() async throws {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("SyncMD-NoRepository-\(UUID().uuidString)", isDirectory: true)
+        do {
+            _ = try await LocalGitService(localURL: missing).pullFastForward(branch: "main", pat: "")
+            XCTFail("Expected opening a missing repository to fail")
+        } catch let error as LocalGitError {
+            guard case .libgit2(let detail) = error else { return XCTFail("Unexpected error: \(error)") }
+            XCTAssertTrue(detail.hasPrefix("Open repo: "), detail)
+            XCTAssertTrue(detail.contains(missing.lastPathComponent), detail)
+        }
+    }
+
     func testLocalGitPullOnlyRestoresLFSPointerStubWhenAlreadyUpToDate() async throws {
         let repoURL = try makeTemporaryGitRepository(prefix: "SyncMD-PullOnlyLFSRestore")
         let originURL = FileManager.default.temporaryDirectory
@@ -8007,6 +8068,8 @@ private final class FakeGitRepository: GitRepositoryProtocol, @unchecked Sendabl
     var pullPlanQueue: [Result<PullPlan, Error>] = []
     /// One entry per pushCurrentBranch call, consumed in order; nil means succeed.
     var pushErrorQueue: [Error?] = []
+    /// One entry per pullFastForward call, consumed in order; nil means succeed.
+    var pullFastForwardErrorQueue: [Error?] = []
     var pullPlanCallCount = 0
     var executePullOnlyCallCount = 0
     var executePullOnlyResult: Result<PullExecutionResult, Error>?
@@ -8130,6 +8193,7 @@ private final class FakeGitRepository: GitRepositoryProtocol, @unchecked Sendabl
 
     func pullFastForward(branch: String, pat: String) async throws -> LocalPullResult {
         pullFastForwardCallCount += 1
+        if !pullFastForwardErrorQueue.isEmpty, let queued = pullFastForwardErrorQueue.removeFirst() { throw queued }
         return recordedPull(try pullResult.get())
     }
 
@@ -9257,6 +9321,10 @@ extension SyncMDTests {
             // A lock left by an interrupted save: clear it and carry on.
             Row(error: LocalGitError.libgit2("Write index: failed to create locked file 'index.lock': File exists"), online: true, expected: .clearStaleLock),
             Row(error: LocalGitError.commitFailed("the index is locked; this might be due to a concurrent or crashed process"), online: true, expected: .clearStaleLock),
+            // A lock left by an interrupted pull or combine: the same.
+            Row(error: LocalGitError.libgit2("Lock HEAD for fast-forward: failed to lock 'HEAD.lock'"), online: true, expected: .clearStaleLock),
+            Row(error: LocalGitError.libgit2("Lock branch for fast-forward: failed to lock 'refs/heads/main.lock'"), online: true, expected: .clearStaleLock),
+            Row(error: LocalGitError.libgit2("Lock merge HEAD: failed to lock 'HEAD.lock'"), online: false, expected: .clearStaleLock),
             // Only a person can decide.
             Row(error: LocalGitError.authenticationFailed("401"), online: true, expected: .needsPerson),
             Row(error: LocalGitError.authenticationFailed("401"), online: false, expected: .needsPerson),
@@ -9412,20 +9480,95 @@ extension SyncMDTests {
         defer { try? fm.removeItem(at: vault) }
 
         // No lock at all: nothing in the way.
-        let nothingThere = await state.clearStaleIndexLock(repoID: fixture.repoConfig.id)
+        let nothingThere = await state.clearStaleGitLocks(repoID: fixture.repoConfig.id)
         XCTAssertTrue(nothingThere)
 
         // A lock made just now may belong to something still running.
         try Data().write(to: lock)
-        let fresh = await state.clearStaleIndexLock(repoID: fixture.repoConfig.id)
+        let fresh = await state.clearStaleGitLocks(repoID: fixture.repoConfig.id)
         XCTAssertFalse(fresh)
         XCTAssertTrue(fm.fileExists(atPath: lock.path))
 
         // One left behind minutes ago is removed.
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-600)], ofItemAtPath: lock.path)
-        let stale = await state.clearStaleIndexLock(repoID: fixture.repoConfig.id)
+        let stale = await state.clearStaleGitLocks(repoID: fixture.repoConfig.id)
         XCTAssertTrue(stale)
         XCTAssertFalse(fm.fileExists(atPath: lock.path))
+    }
+
+    @MainActor
+    func testLeftoverHeadAndBranchLocksAreRemovedOnlyWhenOld() async throws {
+        let fm = FileManager.default
+        let fixture = try GitFixtureFactory.make(state: .clean)
+        defer { fixture.cleanup() }
+        let state = AppState(gitRepositoryFactory: { _ in fixture.repository }, loadPersistedState: false)
+        state.repos = [fixture.repoConfig]
+        let vault = state.vaultURL(for: fixture.repoConfig.id)
+        let git = vault.appendingPathComponent(".git", isDirectory: true)
+        try fm.createDirectory(at: git.appendingPathComponent("refs/heads/notes"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: vault) }
+        let old = Date().addingTimeInterval(-600)
+        func leave(_ name: String, modified: Date = old) throws -> URL {
+            let url = git.appendingPathComponent(name)
+            try Data().write(to: url)
+            try fm.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+            return url
+        }
+        // What a pull cut off between its checks and its last write leaves.
+        let locks = try ["HEAD.lock", "refs/heads/main.lock", "refs/heads/notes/daily.lock", "packed-refs.lock"].map { try leave($0) }
+        // Everything else under .git stays, whatever it is called.
+        let kept = try ["HEAD", "refs/heads/main", "config.lock", "objects.lock"].map { try leave($0) }
+        try fm.createDirectory(at: git.appendingPathComponent("refs/heads/folder.lock"), withIntermediateDirectories: true)
+
+        // One recent lock may belong to something still running: touch none.
+        let recent = try leave("index.lock", modified: Date())
+        let blocked = await state.clearStaleGitLocks(repoID: fixture.repoConfig.id)
+        XCTAssertFalse(blocked)
+        XCTAssertTrue((locks + [recent]).allSatisfy { fm.fileExists(atPath: $0.path) })
+
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: recent.path)
+        let cleared = await state.clearStaleGitLocks(repoID: fixture.repoConfig.id)
+        XCTAssertTrue(cleared)
+        XCTAssertEqual((locks + [recent]).filter { fm.fileExists(atPath: $0.path) }, [])
+        XCTAssertTrue(kept.allSatisfy { fm.fileExists(atPath: $0.path) })
+        XCTAssertTrue(fm.fileExists(atPath: git.appendingPathComponent("refs/heads/folder.lock").path))
+    }
+
+    @MainActor
+    func testRunInterruptedByALeftoverHeadLockClearsItAndFinishes() async throws {
+        let fm = FileManager.default
+        let fixture = try GitFixtureFactory.make(state: .clean)
+        defer { fixture.cleanup() }
+        let newCommit = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        fixture.repository.pullPlanResult = PullPlan(action: .fastForward, branch: "main", localCommitSHA: fixture.repoConfig.gitState.commitSHA, remoteCommitSHA: newCommit, hasLocalChanges: false, aheadBy: 0, behindBy: 1)
+        fixture.repository.pullResult = .success(LocalPullResult(updated: true, newCommitSHA: newCommit))
+        fixture.repository.pullFastForwardErrorQueue = [
+            LocalGitError.libgit2("Lock HEAD for fast-forward: failed to lock 'HEAD.lock'")
+        ]
+        // The server is one save ahead; the pull brings this phone level.
+        let before = fixture.repository.repoInfoResult
+        fixture.repository.repoInfoResult = LocalRepoInfo(
+            branch: before.branch, commitSHA: before.commitSHA, changeCount: 0,
+            syncState: .upToDate, statusEntries: [], remoteCommitSHA: newCommit
+        )
+        let state = AppState(gitRepositoryFactory: { _ in fixture.repository }, loadPersistedState: false)
+        state.repos = [fixture.repoConfig]
+        let vault = state.vaultURL(for: fixture.repoConfig.id)
+        let locks = ["HEAD.lock", "refs/heads/main.lock"].map { vault.appendingPathComponent(".git/\($0)") }
+        try fm.createDirectory(at: vault.appendingPathComponent(".git/refs/heads"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: vault) }
+        for lock in locks {
+            try Data().write(to: lock)
+            try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-600)], ofItemAtPath: lock.path)
+        }
+        let coordinator = VaultBridgeSyncCoordinator()
+
+        await coordinator.sync(repoID: fixture.repoConfig.id, using: state)
+
+        XCTAssertEqual(coordinator.status(for: fixture.repoConfig.id).phase, .complete, coordinator.status(for: fixture.repoConfig.id).message)
+        XCTAssertEqual(locks.filter { fm.fileExists(atPath: $0.path) }, [])
+        XCTAssertEqual(fixture.repository.pullFastForwardCallCount, 2)
+        XCTAssertFalse(state.showError)
     }
 
     @MainActor

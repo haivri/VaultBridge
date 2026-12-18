@@ -676,7 +676,7 @@ final class VaultBridgeSyncCoordinator {
                 // Give the app that is writing a moment to finish its file.
                 try? await Task.sleep(for: .milliseconds(350 * attempt))
             case .clearStaleLock:
-                guard await state.clearStaleIndexLock(repoID: repoID) else {
+                guard await state.clearStaleGitLocks(repoID: repoID) else {
                     presentSyncError("Another save is still finishing on this iPhone. Sync again in a moment.", using: state, automatic: automatic)
                     await update(repo: repo, phase: .failed, message: "Another save is still finishing on this iPhone. Sync again in a moment.", retrySuggested: true)
                     return
@@ -953,26 +953,49 @@ extension AppState {
         return problem
     }
 
-    /// Removes a Git lock an interrupted operation left behind. Runs with the
-    /// vault's lease held, so nothing in this app is using the lock, and
-    /// only touches one old enough that nothing else can be either.
-    func clearStaleIndexLock(repoID: UUID, olderThan age: TimeInterval = 120) async -> Bool {
+    /// Removes Git locks an interrupted operation left behind: the index
+    /// lock a cut-off save holds, and the locks on HEAD and on a branch that
+    /// a cut-off pull or combine holds. Runs with the vault's lease held, so
+    /// nothing in this app is using them, and only touches ones old enough
+    /// that nothing else can be either. One recent lock leaves them all.
+    func clearStaleGitLocks(repoID: UUID, olderThan age: TimeInterval = 120) async -> Bool {
         guard repo(id: repoID)?.isCloned == true, let serialized = try? serializedRepository(repoID: repoID) else { return false }
-        let lockURL = vaultURL(for: repoID).appendingPathComponent(".git/index.lock")
-        let outcome: (cleared: Bool, age: Int?)? = try? await serialized.withLease { _ in
-            guard let modified = (try? FileManager.default.attributesOfItem(atPath: lockURL.path))?[.modificationDate] as? Date else {
-                // Already gone: the retry can go ahead.
-                return (!FileManager.default.fileExists(atPath: lockURL.path), nil)
+        let gitURL = vaultURL(for: repoID).appendingPathComponent(".git", isDirectory: true)
+        let outcome: (cleared: Bool, count: Int, age: Int)? = try? await serialized.withLease { _ in
+            let fm = FileManager.default
+            let now = Date()
+            var stale: [(url: URL, seconds: TimeInterval)] = []
+            for lockURL in Self.gitLockFiles(in: gitURL) {
+                guard let modified = (try? fm.attributesOfItem(atPath: lockURL.path))?[.modificationDate] as? Date else {
+                    // Already gone: nothing in the way. One that cannot be
+                    // read is left alone, and so is everything else.
+                    if fm.fileExists(atPath: lockURL.path) { return (false, 0, 0) }
+                    continue
+                }
+                let seconds = now.timeIntervalSince(modified)
+                guard seconds >= age else { return (false, 0, 0) }
+                stale.append((lockURL, seconds))
             }
-            let seconds = Date().timeIntervalSince(modified)
-            guard seconds >= age else { return (false, nil) }
-            try FileManager.default.removeItem(at: lockURL)
-            return (true, Int(seconds))
+            for lock in stale { try fm.removeItem(at: lock.url) }
+            return (true, stale.count, Int(stale.map(\.seconds).max() ?? 0))
         }
-        if let seconds = outcome?.age {
-            DebugLogger.shared.warning("vaultbridge", "Removed a leftover Git lock", detail: "age=\(seconds)s")
+        if let outcome, outcome.count > 0 {
+            DebugLogger.shared.warning("vaultbridge", "Removed a leftover Git lock", detail: "count=\(outcome.count) age=\(outcome.age)s")
         }
         return outcome?.cleared ?? false
+    }
+
+    /// The lock files Git leaves behind when it is cut off mid-write: the
+    /// index, HEAD, the packed refs, and any single ref. Nothing else under
+    /// `.git` is ever a candidate.
+    nonisolated static func gitLockFiles(in gitURL: URL) -> [URL] {
+        let fm = FileManager.default
+        var candidates = ["index.lock", "HEAD.lock", "packed-refs.lock"].map { gitURL.appendingPathComponent($0) }
+        let refsURL = gitURL.appendingPathComponent("refs", isDirectory: true)
+        if let walker = fm.enumerator(at: refsURL, includingPropertiesForKeys: [.isRegularFileKey]) {
+            for case let url as URL in walker where url.pathExtension == "lock" { candidates.append(url) }
+        }
+        return candidates.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true }
     }
 
     /// The last step of a sync run: attachments and state, without another
